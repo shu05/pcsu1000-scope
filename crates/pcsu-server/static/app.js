@@ -140,12 +140,12 @@ function zoomStep(cur, dir){
 function tPerDiv(){ return TIME_S[cfg.time]; }
 // «1.5ms», «200us», «2div» → секунды; NaN при мусоре. div = деления видимой шкалы.
 function parseTime(str, divUnit, bareMult){   // «1.5ms»/«2div»/«400mV»; div = деления нужной оси
-  const m=/^\s*(-?\d+(?:[.,]\d+)?)\s*(s|ms|\u00b5s|us|ns|ps|div|v|mv)?\s*$/i.exec(String(str||"").replace(/,/g,"."));
+  const m=/^\s*(-?\d+(?:[.,]\d+)?)\s*(s|ms|\u00b5s|us|ns|ps|div|\u0434\u0435\u043b|v|\u0432|mv|\u043c\u0432)?\s*$/i.exec(String(str||"").replace(/,/g,".").replace(/\u0451/g,"\u0435"));
   if(!m) return NaN;
   const v=parseFloat(m[1]);
   const u=(m[2]||"").toLowerCase();
   const mult={s:1,ms:1e-3,"\u00b5s":1e-6,us:1e-6,ns:1e-9,ps:1e-12,
-              div:(divUnit!==undefined?divUnit:effTPerDiv()),v:1,mv:1e-3}[u || (bareMult===1?"v":"s")];
+              div:divUnit, "\u0434\u0435\u043b":divUnit, v:1, "\u0432":1, mv:1e-3, "\u043c\u0432":1e-3}[u || (bareMult===1?"v":"s")];
   return v*mult;
 }
 function shiftFs(){ return frame ? frame.fs : 409600; }
@@ -174,8 +174,24 @@ function trigLevelInfo(){
 function trigLevelLabel(){
   const t = trigLevelInfo();
   let s = fmtVolt(t.volts);
-  if(t.divs !== null) s += " · " + (t.divs>=0?"+":"") + t.divs.toFixed(1) + " \u0434ел";
+  if(t.divs !== null) s += " · " + (t.divs>=0?"+":"") + t.divs.toFixed(1) + " дел";
   $("ro-level").textContent = s;
+  const inp=$("in-level");
+  if(inp && document.activeElement!==inp) inp.value = fmtVolt(t.volts);
+}
+function setLevelFromText(e){                        // «-0.2V», «-50mV» или «1.5дел»
+  const raw=e.target.value; if(!raw.trim()){ return; }
+  const ch=trigSrcCh(), vpd=effVPerDiv(ch), t=parseTime(raw, vpd, 1);
+  if(!Number.isFinite(t)){ e.target.classList.add("bad"); setTimeout(()=>e.target.classList.remove("bad"),900); trigLevelLabel(); return; }
+  let c;
+  if(/дел|div/i.test(raw)){                          // деления над серединой сетки — как показывает подпись
+    c = yToCounts(H/2 - t/vpd*ppdY, ch);
+  } else {                                           // вольты относительно земли
+    c = (frame?frame.gnd:119) + t/voltsPerCount();
+  }
+  c=Math.max(0,Math.min(254,Math.round(c)));
+  cfg.trglevel=c; $("trglevel").value=String(c); patchCfg({trglevel:c}); trigLevelLabel();
+  e.target.value="";
 }
 function posOffPx(ch){ return - ui.posV[ch] / effVPerDiv(ch) * ppdY; }
 function posField(ch){ const el=$("ro-pos"+ch); if(document.activeElement!==el) el.value=fmtV(ui.posV[ch]); }
@@ -184,6 +200,15 @@ function setPosFromText(ev,ch){                 // ручной ввод поз�
   if(!isFinite(v)){ el.classList.add("bad"); setTimeout(()=>el.classList.remove("bad"),900); posField(ch); return; }
   ui.posV[ch]=Math.max(-lim, Math.min(lim, v)); syncPosRegs(); syncPanel();
   patchCfg(ch ? {ypos2:cfg.ypos2} : {ypos1:cfg.ypos1});
+}
+function setZin(id,v){ const el=$(id); if(el && document.activeElement!==el) el.value="×"+v; }
+function zoomFromText(e,axis){                       // «8» или «×8» — точный коэффициент зума
+  const m=/[×x]?\s*([\d.,]+)/i.exec(String(e.target.value).replace(/,/g,"."));
+  const v=m?parseFloat(m[1]):NaN;
+  if(!(Number.isFinite(v)&&v>=1&&v<=1000)){ e.target.classList.add("bad"); setTimeout(()=>e.target.classList.remove("bad"),900);
+    setZin(e.target.id, axis==="h"?ui.hz:ui.vz[axis==="v0"?0:1]); return; }
+  if(axis==="h") ui.hz=v; else ui.vz[axis==="v0"?0:1]=v;
+  syncPanel(); refreshShiftUI();
 }
 function syncPosRegs(){ cfg.ypos1 = Math.max(-128, Math.min(127, Math.round(ui.posV[0] / voltsPerCount())));
   cfg.ypos2 = Math.max(-128, Math.min(127, Math.round(ui.posV[1] / voltsPerCount()))); }
@@ -806,7 +831,7 @@ function syncPanel(){
   $("ro-time").textContent=TIME_LABELS[cfg.time]+(ui.hz>1? " (÷"+ui.hz+")":"");
   trigLevelLabel();
   // зум-индикаторы и расширение диапазона сдвига при горизонтальном зуме
-  $("ro-z0").textContent="×"+ui.vz[0]; $("ro-z1").textContent="×"+ui.vz[1]; $("ro-zh").textContent="×"+ui.hz;
+  setZin("ro-z0",ui.vz[0]); setZin("ro-z1",ui.vz[1]); setZin("ro-zh",ui.hz);
   refreshShiftUI();
   $("eye0").classList.toggle("on",ui.vis[0]); $("eye1").classList.toggle("on",ui.vis[1]);
   document.querySelectorAll(".sec[data-ch]").forEach(s=>
@@ -829,6 +854,10 @@ function wirePanel(){
   const lvlDeb = debounce(v=>patchCfg({trglevel:v}),150);
   $("trglevel").oninput=e=>{cfg.trglevel=+e.target.value;trigLevelLabel();lvlDeb(+e.target.value);};
   $("trgon").onchange=e=>patchCfg({trgon:e.target.checked});
+  $("in-level").onchange=setLevelFromText;
+  $("ro-zh").onchange=e=>zoomFromText(e,"h");
+  $("ro-z0").onchange=e=>zoomFromText(e,"v0");
+  $("ro-z1").onchange=e=>zoomFromText(e,"v1");
   $("eye0").onclick=()=>{ui.vis[0]=!ui.vis[0];syncPanel();};
   $("eye1").onclick=()=>{ui.vis[1]=!ui.vis[1];syncPanel();};
   for(const s of document.querySelectorAll(".sec[data-ch]"))
@@ -876,6 +905,14 @@ function wirePanel(){
   $("btn-ref-auto").onclick=()=>{ autoRef(); };
   $("chk-refauto").onchange=e=>{ sa.autoRef=e.target.checked; if(e.target.checked) refTick(); };
   $("rng-avg").oninput=e=>{ sa.avgPct=+e.target.value; $("ro-avg").textContent=e.target.value+"%"; };
+  $("in-ref").onchange=e=>{ const v=parseFloat(String(e.target.value).replace(/[^\d.+-]/g,""));
+    if(!Number.isFinite(v)){ e.target.classList.add("bad"); setTimeout(()=>e.target.classList.remove("bad"),900); return; }
+    sa.ref=Math.max(-160,Math.min(80,v)); $("rng-ref").value=String(sa.ref);
+    sa.autoRef=false; $("chk-refauto").checked=false;   // ручная установка отключает авторежим
+    updateRefLabel(); e.target.value=""; };
+  $("in-avg").onchange=e=>{ const v=parseFloat(String(e.target.value));
+    if(!Number.isFinite(v)){ e.target.classList.add("bad"); setTimeout(()=>e.target.classList.remove("bad"),900); return; }
+    sa.avgPct=Math.max(0,Math.min(95,Math.round(v))); $("rng-avg").value=String(sa.avgPct); $("ro-avg").textContent=sa.avgPct+"%"; e.target.value=""; };
   $("sa-peak").onchange=e=>sa.peak=e.target.checked;
   markOn("mode",0); markOn("sawin",sa.winIdx); markOn("sadiv",sa.divIdx);
   markOn("sax",0); markOn("saunit",0);

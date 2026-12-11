@@ -112,6 +112,9 @@ input[type=range] { accent-color: var(--accent); width: 110px; }
 .zgrp button { min-width:26px; padding:3px 6px; }
 #scope { cursor:crosshair; }
 .numin { width:104px; background:#0d1117; border:1px solid #2d3742; color:#c9d1d9; border-radius:6px; padding:4px 7px; font-family:monospace; font-size:12px; }
-.numin.bad { border-color:#ff5722; }
+.numin.bad, .zin.bad { border-color:#ff5722; }
 
 button.tiny.live { color:#ff5722; border-color:#ff5722; }
+
+.zin { width:52px; text-align:center; background:#0d1117; border:1px solid #2d3742; color:#c9d1d9;
+      border-radius:6px; padding:2px 4px; font-family:monospace; font-size:12px; }

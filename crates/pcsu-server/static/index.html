@@ -56,7 +56,7 @@
         <button class="eye on" id="eye0" title="показать/скрыть трассу">●</button>
         <div class="seg" id="vdiv0"></div>
         <span class="zgrp" title="цифровой зум по вертикали CH1">
-          <button class="tiny" id="zm0">−</button><span class="mono readout" id="ro-z0">×1</span><button class="tiny" id="zp0">+</button>
+          <button class="tiny" id="zm0">−</button><input type="text" class="mono readout zin" id="ro-z0" value="×1" title="Ввести коэффициент зума вертикального канала 1 напрямую: 8 или ×8 (от 1 до 1000)"><button class="tiny" id="zp0">+</button>
         </span>
       </div>
       <div class="ctl-row">
@@ -71,7 +71,7 @@
         <button class="eye on" id="eye1" title="показать/скрыть трассу">●</button>
         <div class="seg" id="vdiv1"></div>
         <span class="zgrp" title="цифровой зум по вертикали CH2">
-          <button class="tiny" id="zm1">−</button><span class="mono readout" id="ro-z1">×1</span><button class="tiny" id="zp1">+</button>
+          <button class="tiny" id="zm1">−</button><input type="text" class="mono readout zin" id="ro-z1" value="×1" title="Ввести коэффициент зума вертикального канала 2 напрямую: 8 или ×8 (от 1 до 1000)"><button class="tiny" id="zp1">+</button>
         </span>
       </div>
       <div class="ctl-row">
@@ -86,7 +86,7 @@
       <div class="ctl-row">
         <label>Time/div <span class="mono readout" id="ro-time"></span></label>
         <span class="zgrp" title="цифровой зум по горизонтали (колесо мыши на экране, Shift+колесо — вертикаль)">
-          <button class="tiny" id="zmh">−</button><span class="mono readout" id="ro-zh">×1</span><button class="tiny" id="zph">+</button>
+          <button class="tiny" id="zmh">−</button><input type="text" class="mono readout zin" id="ro-zh" value="×1" title="Ввести коэффициент зума горизонтали напрямую: 8 или ×8 (от 1 до 1000)"><button class="tiny" id="zph">+</button>
         </span>
       </div>
     </div>
@@ -102,12 +102,12 @@
         <label class="tgl"><input type="checkbox" id="sa-peak" checked> Peak</label>
       </div>
       <div class="ctl-row">
-        <label>Ref <input type="range" id="rng-ref" min="-160" max="80" value="-20"><span class="mono readout" id="ro-ref"></span></label>
+        <label>Ref <input type="range" id="rng-ref" min="-160" max="80" value="-20"><span class="mono readout" id="ro-ref"></span><input type="text" id="in-ref" class="numin" style="width:64px" placeholder="-30" title="Опорный уровень в дБ мкВ, например -30"></label>
         <button id="btn-ref-auto" class="tiny">Ref auto</button>
         <label class="chk tiny"><input type="checkbox" id="chk-refauto" checked> auto</label>
       </div>
       <div class="ctl-row">
-        <label>Avg <input type="range" id="rng-avg" min="0" max="95" value="50"><span class="mono readout" id="ro-avg"></span></label>
+        <label>Avg <input type="range" id="rng-avg" min="0" max="95" value="50"><span class="mono readout" id="ro-avg"></span><input type="text" id="in-avg" class="numin" style="width:56px" placeholder="50%" title="Процент усреднения спектра, 0..95"></label>
       </div>
     </div>
     <div class="sec">
@@ -118,7 +118,7 @@
         <label class="tgl"><input type="checkbox" id="trgon"> TrgOn</label>
       </div>
       <div class="ctl-row">
-        <label>Level <input type="range" id="trglevel" min="0" max="254" value="127"><span class="mono readout" id="ro-level"></span></label>
+        <label>Level <input type="range" id="trglevel" min="0" max="254" value="127"><span class="mono readout" id="ro-level"></span><input type="text" id="in-level" class="numin" style="width:110px" placeholder="-0.2V · 1.5дел" title="Ввести руками: -0.2V, -50mV (вольты относительно земли) или 1.5дел / 2div (деления над серединой сетки)"></label>
       </div>
     </div>
   </aside>
