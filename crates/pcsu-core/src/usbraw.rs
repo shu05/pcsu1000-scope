@@ -8,7 +8,7 @@
 //! UРБ без пауз вообще. Паузы между опросами приёма (миллисекунды на декод
 //! кадра, вещание и запись слов) переполняли FIFO чипа на несколько байт, срывали
 //! фазу потока и через десятки кадров приводили к залипанию. Выбор канала —
-//! переменная окружения `PCSU_BACKEND=d2xx|libusb` (по умолчанию d2xx).
+//! переменная окружения `PCSU_BACKEND=d2xx|libusb` (по умолчанию libusb).
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -32,13 +32,18 @@ pub struct D2xxLink {
 }
 
 impl Usb {
-    /// Выбор канала по PCSU_BACKEND (libusb|d2xx), умолчание d2xx.
+    /// Выбор канала по PCSU_BACKEND (libusb|d2xx), умолчание libusb.
+    /// С 12.12 libusb — канал по умолчанию: многословные записи поверх
+    /// идущего потока статическая libftd2xx портила через один клик
+    /// (около 20 зависаний за вечер на прямом порту), насос rusb те же
+    /// 70 переключений шкал не потерял ни одного. D2XX оставлен как
+    /// явный PCSU_BACKEND=d2xx для сравнений.
     pub fn open_auto(serial: &str) -> Result<Self> {
         let be = std::env::var("PCSU_BACKEND").unwrap_or_default();
-        if be.eq_ignore_ascii_case("libusb") {
-            Ok(Self::Raw(Box::new(RawLink::open(serial)?)))
-        } else {
+        if be.eq_ignore_ascii_case("d2xx") {
             Self::open_d2xx(serial)
+        } else {
+            Ok(Self::Raw(Box::new(RawLink::open(serial)?)))
         }
     }
 

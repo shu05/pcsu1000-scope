@@ -208,18 +208,28 @@ async fn serve(
                 // Оцифровка идёт: OFF/ON-стробов вообще нет — настройки уходят
                 // в межкадровое окно читателя (OFF посреди записи вешает FPGA,
                 // замер полётным самописцем 11.12). На останове — полный цикл.
-                let st = dev.state().await;
-                if matches!(st, pcsu_core::device::RunState::Running | pcsu_core::device::RunState::Single) {
-                    match dev.set_pending(want.clone()).await {
-                        Ok(applied) => { *applier.cfg_applied.lock().unwrap() = Some(applied); }
-                        Err(e) => eprintln!("pcsu: применение настроек не прошло: {}", e.reason()),
-                    }
-                    continue;
-                }
                 const GAP: std::time::Duration = std::time::Duration::from_millis(700);
                 while applier.cfg_last_apply.lock().unwrap().elapsed() < GAP {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     applier.cfg_pending.swap(false, Ordering::AcqRel);
+                }
+                let st = dev.state().await;
+                if matches!(st, pcsu_core::device::RunState::Running | pcsu_core::device::RunState::Single) {
+                    // Смена панели на идущей оцифровке — только как клик RUN
+                    // у вендора: «стоп → применить → старт». Любые слова
+                    // панели посреди захвата глушат ПЛИС (ночные замеры
+                    // 11.12: живая пачка валит поток через клик на обеих
+                    // транспортных дорожках; остановочный путь — ноль из 60).
+                    let _ = dev.stop().await;
+                    match dev.apply_settings(want.clone()).await {
+                        Ok(applied) => { *applier.cfg_applied.lock().unwrap() = Some(applied); }
+                        Err(e) => eprintln!("pcsu: применение настроек не прошло: {}", e.reason()),
+                    }
+                    if let Err(e) = dev.run().await {
+                        eprintln!("pcsu: автозапуск после применения не прошёл: {}", e.reason());
+                    }
+                    *applier.cfg_last_apply.lock().unwrap() = std::time::Instant::now();
+                    continue;
                 }
                 match dev.apply_settings(want).await {
                     Ok(applied) => { *applier.cfg_applied.lock().unwrap() = Some(applied); }

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "PCSU1000 oscilloscope (MCP)",
+    "description": "Connects the oscilloscope's network MCP endpoint (/mcp) to the agent: measurements, capture, spectrum and device control as native mcp__pcsu__* tools. Set the scope IP and port in plugin settings.",
+    "detail": "docs/DETAIL.md"
+  }
+}
