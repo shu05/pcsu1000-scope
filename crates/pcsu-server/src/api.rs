@@ -175,7 +175,10 @@ where
     // СЕЙЧАС, чтобы run/single стартовали с актуальной развёрткой
     if app.cfg_pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
         let want = app.settings_now();
-        let _ = dev.apply_settings(want).await;
+        if let Ok(a) = dev.apply_settings(want).await {
+            *app.cfg_applied.lock().unwrap() = Some(a);
+        }
+        *app.cfg_last_apply.lock().unwrap() = std::time::Instant::now();
     }
     match f(dev).await {
         Ok(()) => {

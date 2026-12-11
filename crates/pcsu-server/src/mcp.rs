@@ -185,7 +185,10 @@ async fn call_tool(app: &App, name: &str, args: &Value) -> Result<Value, String>
             let action = args.get("action").and_then(Value::as_str).unwrap_or("run");
             if app.cfg_pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
                 let want = app.settings_now();
-                let _ = app.dev.as_ref().unwrap().apply_settings(want).await;
+                if let Ok(a) = app.dev.as_ref().unwrap().apply_settings(want).await {
+                    *app.cfg_applied.lock().unwrap() = Some(a);
+                }
+                *app.cfg_last_apply.lock().unwrap() = std::time::Instant::now();
             }
             let (res, new_state) = match action {
                 "run" => (app.dev.as_ref().unwrap().run().await, "running"),

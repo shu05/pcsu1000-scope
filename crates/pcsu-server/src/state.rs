@@ -74,6 +74,10 @@ pub struct Shared {
     pub bus: broadcast::Sender<Arc<Frame>>,
     /// Будит читателя кадров при run/single.
     pub wake: Notify,
+    /// Последний вариант настроек, реально записанный в прибор (для пропуска
+    /// повторов) и момент последней записи — глобальная выдержка между ними.
+    pub cfg_applied: std::sync::Mutex<Option<pcsu_core::Settings>>,
+    pub cfg_last_apply: std::sync::Mutex<std::time::Instant>,
     /// Есть некие новые настройки, Waiting применения к прибору (коалесинг:
     /// поток событий от ползунков превращается в одну запись в паузе).
     pub cfg_pending: std::sync::atomic::AtomicBool,
@@ -97,6 +101,8 @@ impl Shared {
             bus,
             wake: Notify::new(),
             cfg_pending: std::sync::atomic::AtomicBool::new(false),
+            cfg_applied: std::sync::Mutex::new(None),
+            cfg_last_apply: std::sync::Mutex::new(std::time::Instant::now()),
             stats: Mutex::new(StreamStats::default()),
             ui: Mutex::new(crate::ui::UiState::new()),
             host: "0.0.0.0".into(),

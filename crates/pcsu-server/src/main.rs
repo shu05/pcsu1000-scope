@@ -186,17 +186,35 @@ async fn serve(
                 if !applier.cfg_pending.swap(false, Ordering::AcqRel) {
                     continue;
                 }
+                // Окно склейки: пока события идут, копим их; принудительная
+                // запись — не раньше чем через 2.5 с непрерывного потока
+                // (вендорский аналог — применение по отпусканию ручки).
                 let t0 = std::time::Instant::now();
                 while applier.cfg_pending.swap(false, Ordering::AcqRel)
-                    && t0.elapsed() < std::time::Duration::from_millis(600)
+                    && t0.elapsed() < std::time::Duration::from_millis(2500)
                 {
                     tokio::time::sleep(std::time::Duration::from_millis(90)).await;
                 }
+                // Глобальная выдержка между записями в прибор: непрерывный
+                // поток изменений (drag, sweep агента) не должен превращаться
+                // в конвейер OFF→ON — каждый цикл обрывает текущий захват, и
+                // записи начинают пожирать кадры (наблюдено 11.12: редкие
+                // кадры и «лестница» из обрывков вместо сигнала).
+                const GAP: std::time::Duration = std::time::Duration::from_millis(700);
+                while applier.cfg_last_apply.lock().unwrap().elapsed() < GAP {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    applier.cfg_pending.swap(false, Ordering::AcqRel);
+                }
                 let Some(dev) = applier.dev.clone() else { continue };
                 let want = applier.settings_now();
-                if let Err(e) = dev.apply_settings(want).await {
-                    eprintln!("pcsu: применение настроек не прошло: {}", e.reason());
+                if *applier.cfg_applied.lock().unwrap() == Some(want.clone()) {
+                    continue; // прибор уже в этом состоянии
                 }
+                match dev.apply_settings(want).await {
+                    Ok(applied) => { *applier.cfg_applied.lock().unwrap() = Some(applied); }
+                    Err(e) => eprintln!("pcsu: применение настроек не прошло: {}", e.reason()),
+                }
+                *applier.cfg_last_apply.lock().unwrap() = std::time::Instant::now();
             }
         });
     }
