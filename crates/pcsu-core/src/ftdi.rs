@@ -207,6 +207,12 @@ pub struct PcsuUsb {
     /// момент последней строб-записи (ON/A878): OFF «поверх» сразу за стробом
     /// ломает FPGA (замерено 11.12), поэтому перед любой OFF ждём выдержку.
     last_strobe: Instant,
+    /// подряд перeоткрытий, после которых поток так и не пошёл густо
+    /// (11.12 вечер: болото из одиночных кадров сбрасывало эскалацию, и
+    /// лестница вечно крутилась на мягком лечении)
+    failed_reopens: u8,
+    /// момент последнего принятого кадра — «густой» поток обнуляет счётчик
+    last_frame_at: Instant,
     /// когда последний раз стробили apply в межкадровом окне — слишком
     /// частые OFF→регистры→ON вешают FPGA (шквал 80 мс, замер 11.12)
     last_apply: Instant,
@@ -339,7 +345,9 @@ impl PcsuUsb {
             },
             armed: alive,
             last_strobe: Instant::now(),
-            last_apply: Instant::now(), // probe-ON только что стробнул
+            last_apply: Instant::now(),
+            failed_reopens: 0,
+            last_frame_at: Instant::now(), // probe-ON только что стробнул
             fresh_load: !alive,
             slow_frames: 0,
         last_id: None,
@@ -828,9 +836,19 @@ impl PcsuUsb {
                             // состоянии открытого хэндла/pipe на стороне хоста,
                             // а не в настройке FPGA: тем же словом, но с нового
                             // хэндла, прибор отвечает мгновенно.
-                            log("перевооружение не помогло — перeоткрываю канал");
-                            log(&format!("диагноз канала: {}", self.ft()?.diag()));
-                            self.soft_reopen()?;
+                            if self.failed_reopens >= 2 {
+                                // болото: перeоткрытия возвращают по одному
+                                // кадру, поток не идёт густо — дальше только
+                                // холодная загрузка с RECONFIG
+                                log("перeоткрытия не вернули поток — жёсткая реабилитация");
+                                self.hard_recover()?;
+                                self.failed_reopens = 0;
+                            } else {
+                                self.failed_reopens += 1;
+                                log("перевооружение не помогло — перeоткрываю канал");
+                                log(&format!("диагноз канала: {}", self.ft()?.diag()));
+                                self.soft_reopen()?;
+                            }
                             let [o, n] = protocol::encode_rearm(&self.spec, &self.settings)?;
                             cw_off = o;
                             cw_on = n;
@@ -881,9 +899,14 @@ impl PcsuUsb {
             }
             match protocol::decode_capture(&buf) {
                 Some(pair) => {
+                    // густой поток (кадр за кадром) — значит лечение сработало,
+                    // счётчик неудач больше не держит эскалацию
+                    if self.last_frame_at.elapsed() < Duration::from_millis(1500) {
+                        self.failed_reopens = 0;
+                    }
+                    self.last_frame_at = Instant::now();
                     // порядок вендора из runloop-трассы: R(кадр) → W(OFF) → R(1 ID) → W(ON)
                     self.write_frame(&cw_off)?;
-                    let off_at = Instant::now();
                     let mut id = [0u8; 1];
                     wlog("RID", self.ft()?.queue_status().unwrap_or(usize::MAX));
                     if !matches!(self.ft()?.read(&mut id), Ok(1)) {
@@ -910,32 +933,27 @@ impl PcsuUsb {
                         // reg→reg→reg→0878, а роль A878 играет штатный ON этого
                         // цикла. Лишних OFF/ON-рёбер b29 не генерируем вовсе
                         // (факторный эксперимент M1: 60/60 чисто).
-                        match protocol::encode_apply_settings(&self.spec, &pend) {
+                        match protocol::encode_apply_live(&self.spec, &pend) {
                             Ok(g) => {
-                                // вендор пишет слова не слитно, а с паузами
-                                // между обработчиками сообщений — FPGA успевает
-                                // переварить каждое слово отдельно. ГЛАВНОЕ:
-                                // первое регистровое слово не раньше ~30 мс
-                                // после OFF (b29=0) — более ранняя запись
-                                // вешает оцифровку (замер 11.12).
-                                let gap = Duration::from_millis(35)
-                                    .saturating_sub(off_at.elapsed());
-                                if !gap.is_zero() {
-                                    std::thread::sleep(gap);
-                                }
-                                for f in g[..4].iter() {
+                                // Точная копия вендорского клика по шкале во
+                                // время RUN (re_chain_report §4): регистры и
+                                // apply-пара идут СРАЗУ ПОСЛЕ штатного ON,
+                                // b29 никогда не роняется — REG,REG,REG,
+                                // CW(apply=0,b29=1),CW(apply=1,b29=1). Никакого
+                                // OFF, никаких выдержек вокруг b29: наш старый
+                                // слот прятал внутри пачки слово b29=0, сам себя
+                                // вешал и 11.12 загнал лестницу в болото.
+                                for f in g.iter() {
                                     self.write_frame(f)?;
                                     std::thread::sleep(Duration::from_millis(8));
                                 }
-                                // и ON не сразу за последним регистром
-                                std::thread::sleep(Duration::from_millis(30));
                                 self.settings = pend;
                                 self.last_apply = Instant::now();
                                 let [o, n] = protocol::encode_rearm(&self.spec, &self.settings)?;
                                 cw_off = o;
                                 cw_on = n;
-                                self.ft()?.drop_rx(); // окно начинается с ON
-                                self.write_frame(&cw_on)?; // A878 — вооружает кадр
+                                // финальный A878 группы уже вооружил кадр —
+                                // обычный ON в этом цикле не пишем
                                 self.last_strobe = Instant::now();
                             }
                             Err(e) => {
@@ -1057,13 +1075,18 @@ impl Device for PcsuUsb {
         self.settings = s;
         // группа пишется с дренажом между OFF и ON ровно как rearm_clean:
         // хвоста текущей записи быть не должно — иначе FPGA залипает
-        let (last, head) = frames.split_last().ok_or(Error::Protocol("пустая apply-группа".into()))?;
+        let (_last, head) = frames.split_last().ok_or(Error::Protocol("пустая apply-группа".into()))?;
         for f in head {
-            self.write_frame(f)?; // reg, reg, reg, CW(apply=0) — как в трассе
+            self.write_frame(f)?; // reg, reg, reg, CW(apply=0,b29=0) — как в трассе
         }
-        Self::wait_quiet(self.ft()?, 60, 500)?; // и перед финальным ON — тишина
-        self.write_frame(last)?; // CW(apply=1): b31+b29 — вооружает заново
-        self.armed = true; // финальный A878 уже вооружил очередной кадр
+        // Вендор на остановленной оцифровке заканчивает apply ЛИНЧЕМ 8878
+        // (b31=1,b29=0), а не вооружающим A878: стоб делает только клик RUN,
+        // ровно один раз (re_chain_report §2/§4). Наш прежний финальный A878
+        // вооружал кадр, а следующий за ним OFF от run() вешал FPGA — это и
+        // есть яд связки «apply сразу за RUN/Stop».
+        Self::wait_quiet(self.ft()?, 60, 500)?; // перед латчем — тишина
+        self.write_frame(&cw_off)?; // 8878 — линч, оцифровка не вооружена
+        self.armed = false; // вооружит штатно только run()/capture_once
         self.last_strobe = Instant::now();
         if time_changed {
             self.slow_frames = 0; // новая развёртка — окно заново с базы
