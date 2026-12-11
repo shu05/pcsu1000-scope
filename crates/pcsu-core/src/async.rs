@@ -27,8 +27,15 @@ impl AsyncDevice {
     {
         let guard = self.inner.clone();
         tokio::task::spawn_blocking(move || {
+            if crate::ftdi::wire_on() {
+                eprintln!("CALL t{:?} enter", std::thread::current().id());
+            }
             let mut dev = guard.lock().expect("mutex прибора");
-            f(dev.as_mut())
+            let r = f(dev.as_mut());
+            if crate::ftdi::wire_on() {
+                eprintln!("CALL t{:?} exit ok={}", std::thread::current().id(), r.is_ok());
+            }
+            r
         })
         .await
         .map_err(|e| crate::Error::State(format!("поток драйвера: {e}")))?
@@ -52,6 +59,18 @@ impl AsyncDevice {
             .unwrap_or(RunState::Stopped)
     }
 
+    /// Диагностика USB-канала без остановки сервера.
+    pub async fn diag(&self) -> String {
+        self.block(|d| Ok(d.diag()))
+            .await
+            .unwrap_or_else(|e| format!("diag: {}", e.reason()))
+    }
+
+    /// Лечение залипания выбранным способом + OFF→ON.
+    pub async fn wrench_mode(&self, mode: String) -> Result<String> {
+        self.block(move |d| d.wrench_mode(&mode)).await
+    }
+
     pub async fn settings(&self) -> Settings {
         self.block(|d| Ok(d.settings()))
             .await
@@ -60,6 +79,22 @@ impl AsyncDevice {
 
     pub async fn apply_settings(&self, s: Settings) -> Result<Settings> {
         self.block(move |d| d.apply_settings(&s).map(|_| d.settings())).await
+    }
+
+    /// Настройки в межкадровое окно (без OFF/ON-строба посреди потока).
+    pub async fn set_pending(&self, s: Settings) -> Result<Settings> {
+        self.block(move |d| d.set_pending_settings(&s)).await
+    }
+
+    /// На бегущей оцифровке — в межкадровое окно, на останове — полный цикл.
+    /// Возвращает эффективные настройки прибора.
+    pub async fn apply_or_pending(&self, s: Settings) -> Result<Settings> {
+        let st = self.state().await;
+        if matches!(st, RunState::Running | RunState::Single) {
+            self.set_pending(s.clone()).await
+        } else {
+            self.apply_settings(s).await
+        }
     }
 
     pub async fn run(&self) -> Result<()> {

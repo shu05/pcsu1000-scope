@@ -200,15 +200,26 @@ async fn serve(
                 // в конвейер OFF→ON — каждый цикл обрывает текущий захват, и
                 // записи начинают пожирать кадры (наблюдено 11.12: редкие
                 // кадры и «лестница» из обрывков вместо сигнала).
-                const GAP: std::time::Duration = std::time::Duration::from_millis(700);
-                while applier.cfg_last_apply.lock().unwrap().elapsed() < GAP {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    applier.cfg_pending.swap(false, Ordering::AcqRel);
-                }
                 let Some(dev) = applier.dev.clone() else { continue };
                 let want = applier.settings_now();
                 if *applier.cfg_applied.lock().unwrap() == Some(want.clone()) {
                     continue; // прибор уже в этом состоянии
+                }
+                // Оцифровка идёт: OFF/ON-стробов вообще нет — настройки уходят
+                // в межкадровое окно читателя (OFF посреди записи вешает FPGA,
+                // замер полётным самописцем 11.12). На останове — полный цикл.
+                let st = dev.state().await;
+                if matches!(st, pcsu_core::device::RunState::Running | pcsu_core::device::RunState::Single) {
+                    match dev.set_pending(want.clone()).await {
+                        Ok(applied) => { *applier.cfg_applied.lock().unwrap() = Some(applied); }
+                        Err(e) => eprintln!("pcsu: применение настроек не прошло: {}", e.reason()),
+                    }
+                    continue;
+                }
+                const GAP: std::time::Duration = std::time::Duration::from_millis(700);
+                while applier.cfg_last_apply.lock().unwrap().elapsed() < GAP {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    applier.cfg_pending.swap(false, Ordering::AcqRel);
                 }
                 match dev.apply_settings(want).await {
                     Ok(applied) => { *applier.cfg_applied.lock().unwrap() = Some(applied); }

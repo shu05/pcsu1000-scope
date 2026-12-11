@@ -16,6 +16,7 @@ pub mod error;
 pub mod frame;
 pub mod protocol;
 pub mod stream;
+pub mod usbraw;
 
 #[cfg(feature = "usb")]
 pub mod ftdi;
@@ -27,6 +28,14 @@ pub mod r#async;
 pub use config::{Coupling, Settings, TrgEdge, TrgSource};
 pub use device::{DeviceInfo, Device, RunState};
 pub use error::{Error, Result};
+
+/// Миллисекунды с эпохи — для таймстемпов полётного журнала.
+pub fn epoch_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
 pub use frame::{Frame, FrameMeta, SAMPLES_PER_CHANNEL, TRIGGER_SAMPLE_INDEX};
 pub use protocol::ProtocolSpec;
 pub use r#async::AsyncDevice;

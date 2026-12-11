@@ -52,6 +52,8 @@ pub fn router(app: App) -> Router {
         .route("/api/run", post(api::run))
         .route("/api/stop", post(api::stop))
         .route("/api/single", post(api::single))
+        .route("/api/diag", get(api::diag))
+        .route("/api/wrench", post(api::wrench))
         .route("/api/frame", get(api::frame))
         .route("/api/ui", get(api::get_ui).post(api::post_ui))
         .route("/ws", get(crate::ws::upgrade))

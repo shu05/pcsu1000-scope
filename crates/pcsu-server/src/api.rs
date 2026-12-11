@@ -144,6 +144,31 @@ pub async fn single(State(app): State<App>) -> Reply {
     exec_cmd(&app, |d| async move { d.single().await }, pcsu_core::device::RunState::Single).await
 }
 
+/// Диагностика USB-канала (HALT эндпоинтов, пробная запись) — для расследования.
+pub async fn diag(State(app): State<App>) -> Json<serde_json::Value> {
+    let s = match app.dev.as_ref() {
+        Some(d) => d.diag().await,
+        None => "прибор не подключён".into(),
+    };
+    Json(serde_json::json!({"diag": s}))
+}
+
+/// Аварийное лечение залипания: импульс сброса FPGA на линиях модем-контрола
+/// + свежий OFF→ON, без перeоткрытия USB-канала.
+pub async fn wrench(
+    State(app): State<App>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Reply {
+    let mode = q.get("mode").cloned().unwrap_or_else(|| "modem".into());
+    match app.dev.as_ref() {
+        Some(d) => match d.wrench_mode(mode).await {
+            Ok(s) => (StatusCode::OK, Json(serde_json::json!({"wrench": s}))),
+            Err(e) => (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": e.reason()}))),
+        },
+        None => (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": "прибор не подключён"}))),
+    }
+}
+
 /// Экранное состояние (режим, зум, курсоры, SA) — канон для страницы и MCP.
 pub async fn get_ui(State(app): State<App>) -> Json<serde_json::Value> {
     Json(app.ui.lock().unwrap().to_json())

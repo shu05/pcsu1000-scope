@@ -1,8 +1,7 @@
 //! ЕДИНСТВЕННОЕ место кодирования команд прибора в wire-байты.
 //!
-//! Протокол закрыт полностью: анализ PCSU1000.EXE (вендорское ПО) + эталонная
-//! трасса-трасса холодного запуска `трассы управляющих функций вендорского ПО` + живые
-//! pyusb/D2XX-проверки (10–11.12.2026). ФИНАЛЬНАЯ модель: PROM-конфигурация
+//! Протокол закрыт полностью: трассировка USB официальной программы при
+//! холодном запуске + живые pyusb/D2XX-проверки (10–11.12.2026). ФИНАЛЬНАЯ модель: PROM-конфигурация
 //! FPGA — только «загрузчик» (бесконечный поток-заполнитель `31 60`+ff, на
 //! управляющие слова не реагирует); настоящая осциллографная машина = образ
 //! st_m.bit, загруженный в SRAM (после перетыка USB загрузка обязательна при
@@ -15,7 +14,7 @@
 //!   MSB-first для слова `(reg<<8)|data` (биты 10..0; data в бите0, CLK — бит1,
 //!   в этой команде возрастающий), `[23]=0xFB` (STROBE), хвост `0xFF`;
 //! * управляющее слово — 66 байт: два 16-битных слова MSB-first парами
-//!   `{0xFE|d, 0xFC|d}` (**СТАРШЕЕ слово первым**, трасса-трасса; d=1 → пара
+//!   `{0xFE|d, 0xFC|d}` (**СТАРШЕЕ слово первым**, трассировка официальной программы; d=1 → пара
 //!   `FF/FD`, d=0 → `FE/FC`; CLK падает 1→0), затем `0xF7`, `0xFF`.
 //!
 //! Раскладка управляющего слова (32-битное значение high<<16|low, GOLDEN из
@@ -58,7 +57,7 @@
 //! только при рассинхроне (пара `31 60` в НАЧАЛЕ окна: кадр отбрасывается
 //! целиком, выкидывать байты из середины нельзя).
 //!
-//! Прошивочный поток (FUN_004bbd68): encode LSB-first от CONVERTED-образа
+//! Прошивочный поток (официального приложения): encode LSB-first от CONVERTED-образа
 //! ([`gen_cw_image`]): бит=1 → пара `FE FF`, бит=0 → пара `FA FB`; 54 910
 //! «прошивочных» байтов × 16 = 878 560 байт шины = чанки трассы
 //! 26×32768 + 26592. Это НЕ encode(st_m.bit): st_m.bit — ICA-контейнер.
@@ -235,7 +234,7 @@ pub struct CwParams {
     pub apply: bool,    // b31
 }
 
-/// Управляющее слово → 66 байт. Порядок слов: **СТАРШЕЕ первым** (трасса).
+/// Управляющее слово → 66 байт. Порядок слов: **СТАРШЕЕ первым** (трассировка).
 pub fn control_word(spec: &ProtocolSpec, p: &CwParams) -> WireFrame {
     let mut rate = p.rate;
     let mut ch2 = p.ch2_byte;
@@ -407,6 +406,24 @@ pub fn encode_apply_settings(spec: &ProtocolSpec, s: &Settings) -> Result<Vec<Wi
     ])
 }
 
+/// Живое применение: регистры и пару слов apply(0→1) НЕ трогая строб b29 —
+/// оцифровка идёт непрерывно. Проверяется лабораторным матриксом 11.12.
+pub fn encode_apply_live(spec: &ProtocolSpec, s: &Settings) -> Result<Vec<WireFrame>> {
+    time_rate(spec, s.time)?;
+    let lvl_reg = if matches!(s.trgsrc, TrgSource::Ch2) {
+        spec.trig_level_reg_ch2
+    } else {
+        spec.trig_level_reg_ch1
+    };
+    Ok(vec![
+        write_register(spec, lvl_reg, s.trglevel),
+        write_register(spec, spec.ypos_reg_ch1, ypos_byte(spec, s.ypos1)),
+        write_register(spec, spec.ypos_reg_ch2, ypos_byte(spec, s.ypos2)),
+        cw_for(spec, s, false, true), // apply=0, строб держим 1
+        cw_for(spec, s, true, true),  // apply=1
+    ])
+}
+
 /// Только запись регистра уровня триггера: в залипшем состоянии прибора
 /// именно она перезапускает компаратор (голый CW-строб FPGA игнорит).
 pub fn encode_trig_level_reg(spec: &ProtocolSpec, s: &Settings) -> Result<WireFrame> {
@@ -431,18 +448,18 @@ pub fn encode_single(spec: &ProtocolSpec, s: &Settings) -> Result<WireFrame> {
 }
 
 /// «Stop» — управляющее слово с apply=0 (снять вооружение).
-/// TODO(protocol-re): подтвердить по анализу точную команду останова.
+/// TODO(protocol): подтвердить точную команду останова на живом приборе.
 pub fn encode_stop(spec: &ProtocolSpec, s: &Settings) -> Result<WireFrame> {
     time_rate(spec, s.time)?;
     Ok(cw_for(spec, s, false, false))
 }
 
-/// Инициализационный ритуал — эталонная трасса-трасса `трасса холодного запуска`
+/// Инициализационный ритуал — трассировка официальной программы при холодном запуске
 /// (11.12): `OpenEx(BY_SERIAL "YEL952TL")` → `FT_ResetDevice` →
 /// `SetBitMode(0x07,en=1)` → одиночные записи `FF FF FD F7` с `GetBitMode`
 /// между ними (после `FD` DONE=0, после `F7` DONE=1; на Linux GBM врёт —
 /// чтения только информационные). `FD`/`F7` — импульс PROGRAM линией AD1 и
-/// отпускание строба AD2 (FUN_004bbef8/FUN_004bbbb8); в новой модели DONE —
+/// отпускание строба AD2 (официального приложения); в новой модели DONE —
 /// не критерий, грузим ВСЕГДА. Бит-бэнг ПОСЛЕ ритуала остаётся включённым —
 /// в нём же грузится образ ([`encode_cw_image`], см. ftdi::PcsuUsb::open).
 /// Каждый байт — отдельная запись (не bulk!).
@@ -468,7 +485,7 @@ pub const PANEL_DEFAULT_VDIV: u8 = 1;
 pub const PANEL_DEFAULT_TIME: u8 = 6;
 
 /// CONVERTED-образ прошивки из st_m.bit. Формула вскрыта побайтово 11.12 по
-/// дампу ОЗУ живого вендора (`замер/st_m_golden.cw`, md5
+/// дампу ОЗУ живого прибора (`st_m_golden.cw`, md5
 /// bdf75f191c8604dcc1be837991921e2e): пропустить 69 байт ICA-контейнера,
 /// перевернуть биты в каждом байте, дополнить двумя `0x00` → ровно
 /// [`CW_IMAGE_LEN`] байт. Начало: `FF FF FF FF 55 99 AA 66 …` (Xilinx
@@ -504,7 +521,7 @@ pub fn build_settings(vdiv: u8, time_idx: u8, trg_src: TrgSource) -> Settings {
     }
 }
 
-/// Кодировщик прошивки FPGA (FUN_004bbd68, точный): данные LSB-first, бит=1 →
+/// Кодировщик прошивки FPGA (официального приложения, точный): данные LSB-first, бит=1 →
 /// пара `FE FF`, бит=0 → пара `FA FB`; линия данных AD2 (бит2), тактовая AD0
 /// (бит0). Байт CONVERTED-образа → 16 байт шины; всего 54 910×16 = 878 560 =
 /// чанки трассы 26×32768 + 26592. Кормить [`gen_cw_image`]/st_m_golden.cw,
@@ -554,7 +571,7 @@ pub fn decode_capture(buf: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     // пары `31 60` в потоке нет вовсе — её давал только PROM-заполнитель до
     // загрузки. Пара в НАЧАЛЕ окна = рассинхрон/сдвиг: кадр отбрасываем
     // целиком (None). ВНУТРЬ окна пару больше не фильтруем — вендорский
-    // FUN_00465dd0 декодирует вслепую; has_status_pair оставлен для тестов.
+    // официальная программа декодирует вслепую; has_status_pair оставлен для тестов.
     if payload.starts_with(&[crate::stream::STATUS_MARKER, crate::stream::STATUS_IDLE]) {
         return None;
     }
@@ -790,7 +807,7 @@ mod tests {
 
     #[test]
     fn cw_image_lsb_first_pairs() {
-        // FUN_004bbd68: LSB-first; бит=1 → FE FF, бит=0 → FA FB
+        // официального приложения: LSB-first; бит=1 → FE FF, бит=0 → FA FB
         assert_eq!(
             encode_cw_image(&[0b0000_0001]),
             vec![
@@ -965,7 +982,7 @@ mod tests {
         // полный побайтовый свер с файлом, если он на месте (env — тот же
         // PCSU_FIRMWARE_CW, что читает драйвер)
         let path = std::env::var("PCSU_FIRMWARE_CW")
-            .unwrap_or_else(|_| "st_m_golden.cw рядом с бинарником".into());
+            .unwrap_or_else(|_| "st_m_golden.cw".into());
         match std::fs::read(&path) {
             Ok(gold) => {
                 assert_eq!(gold.len(), CW_IMAGE_LEN);

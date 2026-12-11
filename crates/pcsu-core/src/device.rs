@@ -36,6 +36,25 @@ pub trait Device: Send {
     fn settings(&self) -> Settings;
     /// Закодировать (через [`crate::protocol`]) и отправить настройки прибору.
     fn apply_settings(&mut self, s: &Settings) -> Result<()>;
+    /// Смена настроек без срыва оцифровки: на ходу — в межкадровое окно,
+    /// на останове — сразу. Дефолт для простых реализаций — обычное применение.
+    fn set_pending_settings(&mut self, s: &Settings) -> Result<Settings> {
+        self.apply_settings(s)?;
+        Ok(self.settings())
+    }
+    /// Диагностика USB-канала (текстовый отчёт для журнала/JSON).
+    fn diag(&mut self) -> String {
+        "диагностика не реализована на этом канале".into()
+    }
+    /// Аварийное лечение залипания: сброс FPGA линиями модем-контрола + OFF→ON.
+    fn wrench(&mut self) -> Result<String> {
+        self.wrench_mode("modem")
+    }
+    /// Лечение залипания выбранным способом: halt | modem | sio | reclaim.
+    fn wrench_mode(&mut self, mode: &str) -> Result<String> {
+        let _ = mode;
+        Err(crate::Error::Feature("лечение залипания не реализовано".into()))
+    }
     /// Непрерывная развёртка.
     fn run(&mut self) -> Result<()>;
     fn stop(&mut self) -> Result<()>;

@@ -103,6 +103,8 @@ pcsu serve --sim
 - `GET /api/frame?format=json|raw&single=1` — last or forced single capture
 - `GET/POST /api/ui` — shared screen state (mode, zoom, cursors, SA): the page and MCP agents keep it in sync
 - `GET /ws` — binary frame stream (magic `P`, seq, fs, full scale, ground, two byte planes)
+- `GET /api/diag` — USB channel health: endpoint status and a probe write, for field debugging
+- `POST /api/wrench?mode=halt|modem|sio|reclaim` — manually kick a stalled digitizer without restarting the server
 
 ## MCP for agents
 
@@ -126,6 +128,10 @@ and port in the plugin settings.
 - Equivalent-time sampling at 1 GS/s is experimental and disabled by default.
 - The embedded FPGA image is generated from the device's own bitstream format;
   the driver uploads it to SRAM on each cold start automatically.
+- Rapid mid-stream settings changes (drag storms) can stall the digitizer. The
+  server notices within seconds and heals itself by re-opening the USB handle,
+  so the picture comes back on its own; the event is logged. An alternative
+  libusb transport can be selected with `PCSU_BACKEND=libusb` (experimental).
 
 ## License
 
