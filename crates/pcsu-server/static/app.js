@@ -175,9 +175,14 @@ function trigLevelLabel(){
   const t = trigLevelInfo();
   let s = fmtVolt(t.volts);
   if(t.divs !== null) s += " · " + (t.divs>=0?"+":"") + t.divs.toFixed(1) + " дел";
-  $("ro-level").textContent = s;
+  // единственное поле уровня — инлайн-инпут рядом с ползунком: в нём
+  // вольты, а деления над сеткой — серой подсказкой (дубль-подпись убрана)
   const inp=$("in-level");
-  if(inp && document.activeElement!==inp) inp.value = fmtVolt(t.volts);
+  if(inp){
+    inp.placeholder = t.divs !== null
+      ? (t.divs>=0?"+":"") + t.divs.toFixed(1) + " дел" : s;
+    if(document.activeElement!==inp) inp.value = fmtVolt(t.volts);
+  }
 }
 function setLevelFromText(e){                        // «-0.2V», «-50mV» или «1.5дел»
   const raw=e.target.value; if(!raw.trim()){ return; }
