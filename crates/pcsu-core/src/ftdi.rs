@@ -533,7 +533,11 @@ impl PcsuUsb {
 
     /// Чистое вооружение как на клике Run у вендора: OFF → дренаж → ON.
     /// ON «по ходу» (без OFF) писать нельзя — поток рассинхронизируется.
-    fn rearm_clean(ft: &mut Ftdi, cw_off: &WireFrame, cw_on: &WireFrame) -> Result<()> {
+    fn rearm_clean(&mut self, cw_off: &WireFrame, cw_on: &WireFrame) -> Result<()> {
+        // OFF не раньше выдержки после последнего ON — иначе FPGA залипает
+        // (RUN/Stop сразу за применением настроек с его финальным ON)
+        self.settle_after_strobe();
+        let ft = self.ft()?;
         ft.write_all(cw_off).map_err(map_err)?;
         std::thread::sleep(Duration::from_millis(30));
         Self::drain_rx(ft)?;
@@ -581,7 +585,7 @@ impl PcsuUsb {
             if !self.armed {
                 // после open/run/desync: вооружить кадр как вендор на клике Run:
                 // OFF → дренаж → ON (ON «поверх» живого потока нельзя).
-                Self::rearm_clean(self.ft()?, &cw_off, &cw_on)?;
+                self.rearm_clean(&cw_off, &cw_on)?;
                 self.armed = true;
                 self.last_strobe = Instant::now();
             }
@@ -691,6 +695,7 @@ impl PcsuUsb {
     /// apply=0 — снять вооружение (стоп-кадры вендора в трассе).
     fn disarm(&mut self) -> Result<()> {
         if self.armed {
+            self.settle_after_strobe(); // та же выдержка перед OFF
             let stop = protocol::encode_stop(&self.spec, &self.settings)?;
             self.write_frame(&stop)?;
             self.armed = false;
@@ -748,7 +753,7 @@ impl Device for PcsuUsb {
         // клик Run у вендора: OFF → дренаж хвостов → ON. Именно так, даже
         // если поток уже течёт (ON «поверх» потока рассинхронизирует FPGA).
         let [cw_off, cw_on] = protocol::encode_rearm(&self.spec, &self.settings)?;
-        Self::rearm_clean(self.ft()?, &cw_off, &cw_on)?;
+        self.rearm_clean(&cw_off, &cw_on)?;
         self.armed = true;
         self.last_strobe = Instant::now();
         self.state = RunState::Running;
