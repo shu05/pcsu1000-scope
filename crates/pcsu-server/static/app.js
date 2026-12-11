@@ -23,7 +23,7 @@ let cfg = {vdiv1:2,vdiv2:2,time:9,ypos1:0,ypos2:0,coup1:1,coup2:1,trgon:false,tr
 let frame = null, frameAt = 0, streamFps = 0, statusAge = null;
 const fbuf = {ch1:new Uint8Array(NPTS), ch2:new Uint8Array(NPTS)};
 const ui = {
-  vis:[true,true], activeCh:0, shiftN:0, phosphor:false,
+  vis:[true,true], activeCh:0, shiftN:0, phosphor:false, divLabels:false,
   cursorsOn:false, sel:null, drag:null,
   cur:{x1:TRIG_IDX-800, x2:TRIG_IDX+400, y1:190, y2:66},   // X — номер отсчёта, Y — counts
   meas:{vmax:0,vmin:0,vpp:0,vmean:0,vrms:0,freq:0,period:0,wpos:0,wneg:0,duty:0,rise:0,fall:0},
@@ -489,6 +489,29 @@ function pxToCurY(y){
   if(ui.mode==="sa") return +yToDb(y).toFixed(1);
   return Math.round(specYToF(y));
 }
+// Подписи основных делений шкалы: под каждой жирной вертикальной линией
+// — время относительно точки триггера, слева у жирных горизонтальных —
+// напряжение относительно земли активного канала. Учитывают цифровой
+// зум и панораму, в режимах спектра/спектрограммы не рисуются.
+function drawDivLabels(){
+  if(!ui.divLabels || !frame || ui.mode!=="scope") return;
+  ctx.save();
+  ctx.font="10px monospace"; ctx.textBaseline="alphabetic";
+  ctx.fillStyle="#6c7f92";
+  for(let i=0;i<=DIVX;i++){
+    const x=i*ppdX; if(x<0||x>W) continue;
+    const t=(xToN(x)-TRIG_IDX)/frame.fs;
+    let tx=x+3; if(tx>W-46) tx=W-46;
+    ctx.fillText(fmtS(t),tx,H-16);
+  }
+  for(let j=0;j<=DIVY;j++){
+    const y=j*ppdY; if(y<10||y>H-14) continue;
+    const v=(yToCounts(y,ui.activeCh)-frame.gnd)*frame.fsmv/256/1000;
+    ctx.fillText(fmtV(v),3,y-3);
+  }
+  ctx.restore();
+}
+
 function drawCursors(){
   if(!ui.cursorsOn || !frame) return;
   const c = ui.cur;
@@ -807,6 +830,7 @@ function render(){
     if(sa.autoRef && ui.frameNo%12===0) refTick();
     if(frame.seq!==sa.lastSeq){ sa.lastSeq=frame.seq; if(ui.mode==="spectro") pushSpecColumn(); }
     if(ui.mode==="sa") drawSA(); else drawSpectro();
+    drawDivLabels();
     drawCursors();
     drawSACorner(ui.mode);
     ui.frameNo++;
@@ -822,6 +846,7 @@ function render(){
   if(ui.vis[1]) drawTrace(1);
   drawMeasMarkers();
   drawTrigMarker();
+  drawDivLabels();
   drawCursors();
   drawCornerReadouts();
 }
@@ -895,6 +920,7 @@ function wirePanel(){
     const maxT=lim/fs; ui.shiftN=Math.round(Math.max(-maxT,Math.min(maxT,t))*fs); refreshShiftUI(); };
   $("chk-phosphor").onchange=e=>{ui.phosphor=e.target.checked;};
   $("chk-cursors").onchange=e=>{ui.cursorsOn=e.target.checked;$("cursor-readout").textContent="";};
+  $("chk-divlabels").onchange=e=>{ui.divLabels=e.target.checked;};
   $("btn-cursor-reset").onclick=()=>{ ui.cur=cursorDefaults(); ui.sel=null; };
   $("btn-run").onclick=()=>apiPost("/api/run");
   $("btn-stop").onclick=()=>apiPost("/api/stop");
@@ -1184,7 +1210,7 @@ function uiSnap(){ return {
   vpan:[Math.round(ui.vPanPx[0]),Math.round(ui.vPanPx[1])],
   shift_n:Math.round(ui.shiftN),
   posv:[+ui.posV[0].toFixed(3), +ui.posV[1].toFixed(3)],
-  phosphor:!!ui.phosphor, cursors_on:!!ui.cursorsOn,
+  phosphor:!!ui.phosphor, cursors_on:!!ui.cursorsOn, div_labels:!!ui.divLabels,
   cur:{xi1:Math.round(ui.cur.x1), xi2:Math.round(ui.cur.x2),
        yi1:Math.round(ui.cur.y1), yi2:Math.round(ui.cur.y2)},
   sa:{win_idx:sa.winIdx, div_idx:sa.divIdx, log_x:!!sa.logX, unit:sa.unit,
@@ -1204,6 +1230,7 @@ function applyUi(d){
     if(Array.isArray(d.posv)){ ui.posV=[+d.posv[0]||0, +d.posv[1]||0]; syncPosRegs(); }
     if(typeof d.phosphor==="boolean"){ ui.phosphor=d.phosphor; $("chk-phosphor").checked=d.phosphor; }
     if(typeof d.cursors_on==="boolean"){ ui.cursorsOn=d.cursors_on; $("chk-cursors").checked=d.cursors_on; if(!d.cursors_on)$("cursor-readout").textContent=""; }
+    if(typeof d.div_labels==="boolean"){ ui.divLabels=d.div_labels; $("chk-divlabels").checked=d.div_labels; }
     if(d.cur){ const c=d.cur;
       const zi=(v,d)=>Number.isFinite(+v)?Math.round(+v):d;
       ui.cur={x1:zi(c.xi1,ui.cur.x1), x2:zi(c.xi2,ui.cur.x2), y1:zi(c.yi1,ui.cur.y1), y2:zi(c.yi2,ui.cur.y2)};
