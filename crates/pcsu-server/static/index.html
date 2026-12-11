@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>PCSU1000 — веб-осциллограф</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header id="topbar">
+  <div class="brand">PCSU1000<span class="sub">rust / LAN scope</span></div>
+  <div id="state-chip" class="chip stopped">STOP</div>
+  <div class="runbtns">
+    <button id="btn-run"   class="big run">▶ RUN</button>
+    <button id="btn-stop"  class="big stop">■ STOP</button>
+    <button id="btn-single" class="big single">⚡ SINGLE</button>
+    <button id="btn-auto"  class="util">Auto</button>
+    <button id="btn-fit"   class="util">Fit</button>
+  </div>
+  <div class="conn">
+    <span id="conn-info">…</span>
+    <span id="offline-banner" class="hidden">прибор не подключён</span>
+  </div>
+</header>
+
+<main>
+  <section id="scope-wrap">
+    <div id="scope-toolbar">
+      <div class="seg small" id="mode" title="режим отображения"></div>
+      <label><input type="checkbox" id="chk-cursors"> Cursors</label>
+      <button id="btn-cursor-reset" class="tiny">Reset cursors</button>
+      <label><input type="checkbox" id="chk-phosphor"> Phosphor</label>
+      <button id="btn-snap" class="tiny" title="Снимок экрана PNG: линейки нарисованы, все масштабы встроены в метаданные tEXt">Snap</button>
+      <button id="btn-rec" class="tiny" title="Запись экрана в webm + файл масштабов scales.json">Rec</button>
+      <label>Window shift <input type="range" id="rng-shift" min="-3072" max="3072" value="0" step="1"><span class="mono readout" id="ro-shift"></span></label>
+      <input type="text" id="in-shift" class="numin" placeholder="1.5ms · 2div" title="Можно ввести руками: 1.5ms, 200µs, 2div (деления текущей шкалы)">
+      <span id="cursor-readout" class="mono"></span>
+    </div>
+    <canvas id="scope" width="960" height="480"></canvas>
+    <div id="statusbar" class="mono">
+      <span>fs: <b id="st-fs">—</b></span>
+      <span>full scale: <b id="st-fs-mv">—</b></span>
+      <span>GND: <b id="st-gnd">—</b></span>
+      <span>mem: 4096 pts/ch</span>
+      <span>trig @1024</span>
+      <span>stream: <b id="st-fps">—</b> fps</span>
+      <span>age: <b id="st-age">—</b> ms</span>
+      <span>port: <b id="st-port">—</b></span>
+    </div>
+    <div id="measure-bar"></div>
+  </section>
+
+  <aside id="panel">
+    <div class="sec" data-ch="0">
+      <div class="sec-title v">VERT · CH1</div>
+      <div class="chrow">
+        <button class="eye on" id="eye0" title="показать/скрыть трассу">●</button>
+        <div class="seg" id="vdiv0"></div>
+        <span class="zgrp" title="цифровой зум по вертикали CH1">
+          <button class="tiny" id="zm0">−</button><span class="mono readout" id="ro-z0">×1</span><button class="tiny" id="zp0">+</button>
+        </span>
+      </div>
+      <div class="ctl-row">
+        <label>V/div <span class="mono readout" id="ro-vdiv0"></span></label>
+        <label>Position <input type="range" class="vslider" id="pos0" min="-128" max="127" value="0"><input type="text" id="ro-pos0" class="numin" style="width:92px" title="Можно ввести руками: 400mV, -0.5V, 2div (деления по вертикали)"></label>
+        <div class="seg small" id="coup0"></div>
+      </div>
+    </div>
+    <div class="sec" data-ch="1">
+      <div class="sec-title v2">VERT · CH2</div>
+      <div class="chrow">
+        <button class="eye on" id="eye1" title="показать/скрыть трассу">●</button>
+        <div class="seg" id="vdiv1"></div>
+        <span class="zgrp" title="цифровой зум по вертикали CH2">
+          <button class="tiny" id="zm1">−</button><span class="mono readout" id="ro-z1">×1</span><button class="tiny" id="zp1">+</button>
+        </span>
+      </div>
+      <div class="ctl-row">
+        <label>V/div <span class="mono readout" id="ro-vdiv1"></span></label>
+        <label>Position <input type="range" class="vslider" id="pos1" min="-128" max="127" value="0"><input type="text" id="ro-pos1" class="numin" style="width:92px" title="Можно ввести руками: 400mV, -0.5V, 2div (деления по вертикали)"></label>
+        <div class="seg small" id="coup1"></div>
+      </div>
+    </div>
+    <div class="sec">
+      <div class="sec-title h">HORIZ</div>
+      <div class="seg wide" id="time"></div>
+      <div class="ctl-row">
+        <label>Time/div <span class="mono readout" id="ro-time"></span></label>
+        <span class="zgrp" title="цифровой зум по горизонтали (колесо мыши на экране, Shift+колесо — вертикаль)">
+          <button class="tiny" id="zmh">−</button><span class="mono readout" id="ro-zh">×1</span><button class="tiny" id="zph">+</button>
+        </span>
+      </div>
+    </div>
+    <div class="sec hidden" id="sa-sec">
+      <div class="sec-title h">SPECTRUM · SA/SPECTRO</div>
+      <div class="ctl-row">
+        <div class="seg small" id="sawin" title="сглаживающее окно БПФ"></div>
+        <div class="seg small" id="sax" title="шкала частоты"></div>
+      </div>
+      <div class="ctl-row">
+        <div class="seg small" id="sadiv" title="дБ на деление"></div>
+        <div class="seg small" id="saunit"></div>
+        <label class="tgl"><input type="checkbox" id="sa-peak" checked> Peak</label>
+      </div>
+      <div class="ctl-row">
+        <label>Ref <input type="range" id="rng-ref" min="-160" max="80" value="-20"><span class="mono readout" id="ro-ref"></span></label>
+        <button id="btn-ref-auto" class="tiny">Ref auto</button>
+        <label class="chk tiny"><input type="checkbox" id="chk-refauto" checked> auto</label>
+      </div>
+      <div class="ctl-row">
+        <label>Avg <input type="range" id="rng-avg" min="0" max="95" value="50"><span class="mono readout" id="ro-avg"></span></label>
+      </div>
+    </div>
+    <div class="sec">
+      <div class="sec-title t">TRIG</div>
+      <div class="ctl-row">
+        <div class="seg small" id="trgsrc"></div>
+        <div class="seg small" id="trgedge"></div>
+        <label class="tgl"><input type="checkbox" id="trgon"> TrgOn</label>
+      </div>
+      <div class="ctl-row">
+        <label>Level <input type="range" id="trglevel" min="0" max="254" value="127"><span class="mono readout" id="ro-level"></span></label>
+      </div>
+    </div>
+  </aside>
+</main>
+
+<script src="/app.js"></script>
+</body>
+</html>

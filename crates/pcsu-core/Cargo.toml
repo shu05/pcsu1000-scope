@@ -1,0 +1,28 @@
+[package]
+name = "pcsu-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PCSU1000 driver: FTDI protocol, frame parser, simulator"
+
+[features]
+default = ["usb", "sim"]
+# Настоящий USB через FTDI D2XX (crate libftd2xx, вендорные библиотеки в комплекте).
+usb = ["dep:libftd2xx"]
+# Заглушка USB-бэкенда: бинарь собирается и линкуется без библиотек FTDI
+# (открытие реального устройства возвращает ошибку; --sim работает).
+mock-usb = []
+# Встроенный симулятор прибора (--sim), работает без железа.
+sim = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_repr = "0.1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "time", "sync"] }
+libftd2xx = { version = "0.33", optional = true, features = ["static"] }
+libc = "0.2"
+
+[dev-dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

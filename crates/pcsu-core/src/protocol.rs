@@ -1,0 +1,1041 @@
+//! ЕДИНСТВЕННОЕ место кодирования команд прибора в wire-байты.
+//!
+//! Протокол закрыт полностью: полностью восстановлен по трассам — эталонная
+//! трасса холодного запуска + живые
+//! pyusb/D2XX-проверки (10–11.12.2026). ФИНАЛЬНАЯ модель: PROM-конфигурация
+//! FPGA — только «загрузчик» (бесконечный поток-заполнитель `31 60`+ff, на
+//! управляющие слова не реагирует); настоящая осциллографная машина = образ
+//! st_m.bit, загруженный в SRAM (после перетыка USB загрузка обязательна при
+//! каждом открытии). Инициализация идёт бит-бэнгом FTDI, но ПОСЛЕ ЗАГРУЗКИ
+//! ПРИБОР НАВСЕГДА переходит в **FIFO-режим** (бит-бэнг выключен до
+//! перезагрузки прибора): команды — обычные bulk-записи кадров, никакого
+//! SetBitMode в RUN-цикле. Кадр = один `FT_Write` целиком:
+//!
+//! * регистровая команда — 25 байт: `[0]=0xFD`, 11 пар `{0xFC|d, 0xFE|d}`
+//!   MSB-first для слова `(reg<<8)|data` (биты 10..0; data в бите0, CLK — бит1,
+//!   в этой команде возрастающий), `[23]=0xFB` (STROBE), хвост `0xFF`;
+//! * управляющее слово — 66 байт: два 16-битных слова MSB-first парами
+//!   `{0xFE|d, 0xFC|d}` (**СТАРШЕЕ слово первым**, по трассе; d=1 → пара
+//!   `FF/FD`, d=0 → `FE/FC`; CLK падает 1→0), затем `0xF7`, `0xFF`.
+//!
+//! Раскладка управляющего слова (32-битное значение high<<16|low, GOLDEN из
+//! живого вендорова RUN — панель 50µs/div, CH1 50mV, CH2 20mV):
+//! `0xA27D4902` (b29=1) / `0x827D4902` (b29=0), т.е. high=`0xA27D`/`0x827D`,
+//! low=`0x4902`:
+//!
+//! ```text
+//! b31 apply          — «применить» (всегда 1 в рабочем слове)
+//! b30 ETS            — режим ETS (e91a≠0); при ETS код развёртки |= 0x80
+//! b29 строб оцифровки — пульс захвата: 1 → идёт кадр, 0 → пауза (наш strobe)
+//! b28 фронт e72d     — ИНВЕРТИРУЕТСЯ при источнике Ch2; ↑→0, ↓→1 (наблюдение)
+//! b27 разр. уровня e72c — «триггер по уровню включён» (наш trgon)
+//! b9..8 источник     — 0=Ch1, 1=Ch2, 2=Ext (живой вендор работал с src=2!)
+//! b7..0 код развёртки — лестница подтверждена живьём (7C=100µs, 7D=50µs...)
+//! b15..8 low: байт CH1, b7..0 low: байт CH2 (маскированные, см. ch_byte)
+//! ```
+//!
+//! Байты каналов (расшифрованы ДО БАЙТА): берётся код аттенюатора (наша
+//! таблица e720/e721 или wire-форма из `vdiv_raw_*`), затем если канал ВКЛЮЧЁН
+//! (флаги e732/e734==1) применяется МАСКА: CH1 `&= 0x5F`, CH2 `&= 0x3F`; если
+//! выключен — вместо маски `|= 0x10` (CH1, e733==0) / `|= 0x20` (CH2, e735==0).
+//! Пример золотого слова: CH1 50mV → wire-форма 0x69 → `&0x5F` = 0x49;
+//! CH2 20mV → 0x42 → `&0x3F` = 0x02. При ETS в байт CH2 ещё `|= 0x80`
+//! (e8ff && e740==1). ВНИМАНИЕ: сразу после холодного старта (трасса 11.12)
+//! флаги находятся в состоянии, при котором байты проходят БЕЗ маскирования —
+//! низкое слово дефолтной панели `0x2C58` = сырые wire-коды CH1 `0x2C` (1V/div)
+//! и CH2 `0x58`. Для этого состояния — [`ProtocolSpec::cold_start`] с единичными
+//! масками; золотой путь `default()` им не трогается.
+//!
+//! Дисциплина записи (ФИНАЛЬНАЯ трасса 11.12): после инициализации и загрузки
+//! шина МОЛЧИТ (нулевой трафик, никакого idle-потока); команды = обычный
+//! `FT_Write` кадра (25/66 Б) в FIFO-режиме, порядок сохраняет драйвер.
+//! Бит-бэнг — только в фазе загрузки прошивки.
+//!
+//! RUN-цикл вендора (трасса, кадр каждые 62–63 мс при rate 0x78 = 1 ms/div):
+//! `CW(b13=0)` → поллинг `FT_GetQueueStatus` (~200/с) → при QS ≥ 0x2000:
+//! `FT_Read(8192)` → `FT_Read(1)` = ID-байт → `CW(b13=1)` (вооружение
+//! следующего кадра). Purge/Reset между кадрами запрещены; полный дренаж RX —
+//! только при рассинхроне (пара `31 60` в НАЧАЛЕ окна: кадр отбрасывается
+//! целиком, выкидывать байты из середины нельзя).
+//!
+//! Прошивочный поток (FUN_004bbd68): encode LSB-first от CONVERTED-образа
+//! ([`gen_cw_image`]): бит=1 → пара `FE FF`, бит=0 → пара `FA FB`; 54 910
+//! «прошивочных» байтов × 16 = 878 560 байт шины = чанки трассы
+//! 26×32768 + 26592. Это НЕ encode(st_m.bit): st_m.bit — ICA-контейнер.
+//!
+//! Плавающий вход даёт код 0 → `~0 = FF` в потоке: «ff-поток» при щупах в
+//! воздухе — ВАЛИДНЫЕ данные (скорость совпала с fs-формулой), тронуть жало
+//! пальца = размах.
+//!
+//! Правки байтов сводятся к числам в [`ProtocolSpec`]; кодеры не трогаем.
+
+use crate::config::{Coupling, Settings, TrgEdge, TrgSource};
+use crate::{Error, Result};
+use serde::{Deserialize, Serialize};
+
+/// Кадр = один FT_Write целиком.
+pub type WireFrame = Vec<u8>;
+
+/// Карта wire-протокола: байты-константы кодировщиков и таблицы кодов FPGA.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtocolSpec {
+    // ---- бит-бэнг: маска и «высокие» биты idle (только фаза загрузки образа)
+    pub bitbang_mask: u8, // 0x07: бит0=DATA, бит1=CLK, бит2=STROBE
+    // ---- регистровая команда (25 байт)
+    pub reg_sync: u8,          // 0xFD
+    pub reg_clk_low_base: u8,  // 0xFC | data_bit (CLK низкий + дата)
+    pub reg_clk_high_base: u8, // 0xFE | data_bit (CLK высокий)
+    pub reg_strobe: u8,        // 0xFB (STROBE низкий)
+    pub reg_idle: u8,          // 0xFF
+    /// Хвост idle-байтами; эталонный вендорский кадр в FIFO-режиме — ровно 25,
+    /// хвоста нет (трасса 11.12: FT_Write n=25).
+    pub reg_trailing_idle: usize,
+    // ---- управляющее слово (66 байт); data=бит0 обоих байтов, CLK=бит1 падающий
+    pub cw_pair_hi_base: u8, // 0xFE (d=1 → FF)
+    pub cw_pair_lo_base: u8, // 0xFC (d=1 → FD)
+    pub cw_end: u8,          // 0xF7
+    pub cw_idle: u8,         // 0xFF
+    /// Хвост idle-байтами; эталонный кадр — ровно 66 (трасса: FT_Write n=66).
+    pub cw_trailing_idle: usize,
+    // ---- коды V/div: индекс DLL (0=2V…8=5mV) → чистый код FPGA (e720/e721)
+    pub vdiv_codes: [u8; 9],
+    /// Wire-форма кода до маскировки (наблюдено: CH1 50mV: 0x1e→0x69,
+    /// CH2 20mV: 0x0e→0x42). None = wire-форма равна чистой таблице.
+    /// Остальные индексы заполнит дифф-прогон agent-1. // TODO(protocol-re)
+    pub vdiv_raw_ch1: [Option<u8>; 9],
+    pub vdiv_raw_ch2: [Option<u8>; 9],
+    /// Флаги «канал включён» (e732/e734): true → маска, false → OR-флаг OFF.
+    pub ch_on: [bool; 2],
+    pub ch_mask_on: [u8; 2], // CH1 &= 0x5F, CH2 &= 0x3F (подтв. золотым словом)
+    pub ch_or_off: [u8; 2],  // выключен: CH1 |= 0x10 (e733==0), CH2 |= 0x20 (e735==0)
+    // ---- коды развёртки: поле rate (биты 0..7 старшего слова); лестница
+    // подтверждена живьём (7C=100µs, 7D=50µs, 7E=20µs, 40=10µs, 20=5µs).
+    // ETS (индексы 15..18) первой версией НЕ реализован: код 0x00 и b30/0x80.
+    pub rate_codes: [u8; 19],
+    // ---- триггер: источник на проводе 0=Ch1, 1=Ch2, 2=Ext (уточнено трассой)
+    pub trg_src_ch1: u8,
+    pub trg_src_ch2: u8,
+    pub trg_src_ext: u8,
+    pub trig_level_reg_ch1: u8, // регистр 0
+    pub trig_level_reg_ch2: u8, // регистр 1
+    pub ypos_reg_ch1: u8,       // регистр 7
+    pub ypos_reg_ch2: u8,       // регистр 5
+    pub ypos_center: u8,        // 0x80 = центр позиции
+    // ---- биты старшего слова управляющего слова (нумерация 32-битного CW:
+    // b31..b16 здесь; b27=e72c разр. уровня, b28=e72d фронт, b29 строб,
+    // b30 ETS, b31 apply — золотое слово 0xA27D4902)
+    pub bit_lvl_en: u8, // 11 (в 16-битном high) = b27 e72c
+    pub bit_edge: u8,   // 12 = b28 e72d (инвертируется при источнике Ch2)
+    pub bit_strobe: u8, // 13 = b29 строб оцифровки (пульс захвата)
+    pub bit_ets: u8,    // 14 = b30 режим ETS
+    pub bit_apply: u8,  // 15 = b31 применить
+    /// Таймаут ожидания кадра, мс.
+    pub read_timeout_ms: u64,
+}
+
+impl Default for ProtocolSpec {
+    fn default() -> Self {
+        let mut vdiv_raw_ch1 = [None; 9];
+        vdiv_raw_ch1[5] = Some(0x69); // 50mV: e720=0x1e → wire 0x69 (трасса)
+        let mut vdiv_raw_ch2 = [None; 9];
+        vdiv_raw_ch2[6] = Some(0x42); // 20mV: e721=0x0e → wire 0x42 (трасса)
+        Self {
+            bitbang_mask: 0x07,
+            reg_sync: 0xFD,
+            reg_clk_low_base: 0xFC,
+            reg_clk_high_base: 0xFE,
+            reg_strobe: 0xFB,
+            reg_idle: 0xFF,
+            reg_trailing_idle: 0,
+            cw_pair_hi_base: 0xFE,
+            cw_pair_lo_base: 0xFC,
+            cw_end: 0xF7,
+            cw_idle: 0xFF,
+            cw_trailing_idle: 0,
+            vdiv_codes: [
+                0x01, 0x1B, 0x0B, 0x1D, 0x0D, 0x1E, 0x0E, 0x16, 0x06,
+            ],
+            vdiv_raw_ch1,
+            vdiv_raw_ch2,
+            ch_on: [true; 2], // дефолт драйвера = каналы включены (как вендор)
+            ch_mask_on: [0x5F, 0x3F],
+            ch_or_off: [0x10, 0x20],
+            rate_codes: [
+                0x60, 0x70, 0x61, 0x62, 0x71, 0x72, 0x78, 0x79, 0x7A, 0x7C, 0x7D, 0x7E, 0x40,
+                0x20, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ], // idx14 (2µs) = 0x00 + множитель; idx15..18 ETS = 0x00 + b30/|0x80 // TODO(protocol-re): множители ETS
+            trg_src_ch1: 0,
+            trg_src_ch2: 1, // трасса: 0=Ch1, 1=Ch2, 2=Ext
+            trg_src_ext: 2,
+            trig_level_reg_ch1: 0,
+            trig_level_reg_ch2: 1,
+            ypos_reg_ch1: 7,
+            ypos_reg_ch2: 5,
+            ypos_center: 0x80,
+            bit_lvl_en: 11,
+            bit_edge: 12,
+            bit_strobe: 13,
+            bit_ets: 14,
+            bit_apply: 15,
+            read_timeout_ms: 5000,
+        }
+    }
+}
+
+impl ProtocolSpec {
+    /// Состояние флагов e732/e734 сразу после загрузки SRAM-образа (эталонная
+    /// трасса 11.12, дефолтная панель WinDso.ini): байты каналов в низком слове
+    /// CW проходят **без маскирования** — низкое слово `0x2C58` = сырые
+    /// wire-коды CH1 `0x2C` (1V/div) и CH2 `0x58`. Единичные маски при
+    /// `ch_on=true` дают ровно это; золотое слово A27D:4902 старым путём
+    /// `default()` остаётся нетронутым.
+    pub fn cold_start() -> Self {
+        let mut raw_ch1 = <[Option<u8>; 9]>::default();
+        raw_ch1[1] = Some(0x2C); // 1V/div: wire-код из трассы 11.12
+        let mut raw_ch2 = <[Option<u8>; 9]>::default();
+        raw_ch2[1] = Some(0x58); // CH2 той же панели
+        Self {
+            ch_mask_on: [0xFF, 0xFF],
+            vdiv_raw_ch1: raw_ch1,
+            vdiv_raw_ch2: raw_ch2,
+            ..Self::default()
+        }
+    }
+}
+
+// ---------------------------------------------------------------- кодеры
+
+/// Регистровая команда: `write_register(reg[3бита], data)` → 25 байт.
+pub fn write_register(spec: &ProtocolSpec, reg: u8, data: u8) -> WireFrame {
+    let word = (((reg & 0b111) as u16) << 8) | u16::from(data);
+    let mut out = Vec::with_capacity(25);
+    out.push(spec.reg_sync);
+    for bit in (0..11).rev() {
+        let d = ((word >> bit) & 1) as u8;
+        out.push(spec.reg_clk_low_base | d); // CLK низкий + дата
+        out.push(spec.reg_clk_high_base | d); // CLK высокий
+    }
+    out.push(spec.reg_strobe);
+    out.push(spec.reg_idle);
+    out.resize(out.len() + spec.reg_trailing_idle, spec.reg_idle);
+    out
+}
+
+/// Поля управляющего слова — см. раскладку в доке модуля.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CwParams {
+    pub ch1_byte: u8,   // маскированный байт CH1 (см. [`ch_byte`])
+    pub ch2_byte: u8,   // маскированный байт CH2
+    pub rate: u8,       // код развёртки (без b30)
+    pub src_bits: u8,   // 0=Ch1, 1=Ch2, 2=Ext
+    pub lvl_en: bool,   // b27 e72c — разрешение уровня (наш trgon)
+    pub edge_bit: bool, // b28 e72d — уже с учётом инверсии при Ch2
+    pub ets: bool,      // b30; также rate|=0x80 и ch2|=0x80
+    pub strobe: bool,   // b29 — фаза пульса захвата
+    pub apply: bool,    // b31
+}
+
+/// Управляющее слово → 66 байт. Порядок слов: **СТАРШЕЕ первым**, по трассе.
+pub fn control_word(spec: &ProtocolSpec, p: &CwParams) -> WireFrame {
+    let mut rate = p.rate;
+    let mut ch2 = p.ch2_byte;
+    if p.ets {
+        rate |= 0x80; // e91a≠0
+        ch2 |= 0x80; // e8ff && e740==1
+    }
+    let low16: u16 = (u16::from(ch2)) | (u16::from(p.ch1_byte) << 8);
+    let mut high16: u16 = (u16::from(rate) & 0xFF) | ((u16::from(p.src_bits & 0b11)) << 8);
+    if p.lvl_en {
+        high16 |= 1 << spec.bit_lvl_en;
+    }
+    if p.edge_bit {
+        high16 |= 1 << spec.bit_edge;
+    }
+    if p.strobe {
+        high16 |= 1 << spec.bit_strobe;
+    }
+    if p.ets {
+        high16 |= 1 << spec.bit_ets;
+    }
+    if p.apply {
+        high16 |= 1 << spec.bit_apply;
+    }
+    let mut out = Vec::with_capacity(66);
+    for word in [high16, low16] {
+        for bit in (0..16).rev() {
+            let d = ((word >> bit) & 1) as u8;
+            // Пара {0xFE|d, 0xFC|d}: data в бите0, CLK(бит1) падает 1→0;
+            // d=1 → FF/FD, d=0 → FE/FC — байт-в-байт из трассы.
+            out.push(spec.cw_pair_hi_base | d);
+            out.push(spec.cw_pair_lo_base | d);
+        }
+    }
+    out.push(spec.cw_end);
+    out.push(spec.cw_idle);
+    out.resize(out.len() + spec.cw_trailing_idle, spec.cw_idle);
+    out
+}
+
+/// Разобрать управляющее слово обратно (для тестов и самодиагностики).
+pub fn decode_control_word(spec: &ProtocolSpec, frame: &[u8]) -> Option<(u16, u16)> {
+    if frame.len() != 64 + 2 + spec.cw_trailing_idle {
+        return None;
+    }
+    if frame[64] != spec.cw_end || frame[65] != spec.cw_idle {
+        return None;
+    }
+    let mut words = [0u16; 2]; // [high, low] — порядок передачи
+    for (wi, word) in words.iter_mut().enumerate() {
+        let base = wi * 32;
+        for bi in 0..16 {
+            let p = base + bi * 2;
+            let hi = frame.get(p)? & 1;
+            let lo = frame.get(p + 1)? & 1;
+            if (frame[p] & !1) != spec.cw_pair_hi_base
+                || (frame[p + 1] & !1) != spec.cw_pair_lo_base
+            {
+                return None;
+            }
+            if hi != lo {
+                return None;
+            }
+            *word |= (hi as u16) << (15 - bi);
+        }
+    }
+    Some((words[1], words[0])) // вернём (low, high)
+}
+
+// ---------------------------------------------------------------- семантика
+
+/// Чистый код FPGA для индекса V/div (DLL-нумерация 0=2V…8=5mV), без
+/// маскировки каналов.
+pub fn vdiv_code(spec: &ProtocolSpec, _ch: u8, idx: u8) -> u8 {
+    spec.vdiv_codes[idx.min(8) as usize]
+}
+
+/// Байт канала в управляющем слове: wire-форма (или чистая таблица) плюс
+/// маскировка флагами канала: ВКЛЮЧЁН → маска (CH1 `&0x5F`, CH2 `&0x3F`),
+/// ВЫКЛЮЧЕН → `|0x10`/`|0x20`. Подтверждено золотым словом 0xA27D4902.
+pub fn ch_byte(spec: &ProtocolSpec, ch: u8, idx: u8) -> u8 {
+    let idx = idx.min(8) as usize;
+    let raw = match ch & 1 {
+        0 => spec.vdiv_raw_ch1[idx].unwrap_or(spec.vdiv_codes[idx]),
+        _ => spec.vdiv_raw_ch2[idx].unwrap_or(spec.vdiv_codes[idx]),
+    };
+    if spec.ch_on[(ch & 1) as usize] {
+        raw & spec.ch_mask_on[(ch & 1) as usize]
+    } else {
+        raw | spec.ch_or_off[(ch & 1) as usize]
+    }
+}
+
+pub fn time_rate(spec: &ProtocolSpec, idx: u8) -> Result<u8> {
+    if idx >= crate::config::ETS_FIRST_INDEX {
+        return Err(Error::Feature(format!(
+            "ETS time/div индекс {idx} (1 GS/s) первой версией не реализован"
+        )));
+    }
+    Ok(spec.rate_codes[idx as usize])
+}
+
+pub fn trg_src_bits(spec: &ProtocolSpec, src: TrgSource) -> u8 {
+    match src {
+        TrgSource::Ch1 => spec.trg_src_ch1,
+        TrgSource::Ch2 => spec.trg_src_ch2,
+        TrgSource::Ext => spec.trg_src_ext,
+    }
+}
+
+/// Байт YPosition: диапозон −128..=127 со смещением центра 0x80.
+pub fn ypos_byte(spec: &ProtocolSpec, ypos: i8) -> u8 {
+    (spec.ypos_center as i16 + i16::from(ypos)) as u8
+}
+
+/// Бит фронта b28: по наблюдению ↑→0, ↓→1; при источнике Ch2 ИНВЕРТИРУЕТСЯ
+/// (e72d). // TODO(protocol-re): второе наблюдение для подтверждения полярности
+pub fn edge_bit(_spec: &ProtocolSpec, edge: TrgEdge, src: TrgSource) -> bool {
+    let base = matches!(edge, TrgEdge::Negative);
+    if matches!(src, TrgSource::Ch2) {
+        !base
+    } else {
+        base
+    }
+}
+
+fn cw_for(spec: &ProtocolSpec, s: &Settings, apply: bool, strobe: bool) -> WireFrame {
+    control_word(
+        spec,
+        &CwParams {
+            ch1_byte: ch_byte(spec, 0, s.vdiv1),
+            ch2_byte: ch_byte(spec, 1, s.vdiv2),
+            rate: time_rate(spec, s.time).unwrap_or(0), // ETS отсекается выше по стеку
+            src_bits: trg_src_bits(spec, s.trgsrc),
+            lvl_en: s.trgon,
+            edge_bit: edge_bit(spec, s.trgedge, s.trgsrc),
+            ets: s.is_ets(),
+            strobe,
+            apply,
+        },
+    )
+}
+
+/// Пульс оцифровки: пара CW со strobe=0 / strobe=1. Между ними драйвер держит
+/// чтение ID-байта (см. док модуля); Purge/Reset запрещены.
+pub fn encode_rearm(spec: &ProtocolSpec, s: &Settings) -> Result<[WireFrame; 2]> {
+    time_rate(spec, s.time)?;
+    Ok([cw_for(spec, s, true, false), cw_for(spec, s, true, true)])
+}
+
+/// Полная последовательность применения настроек — ровно как в родном
+/// приложении: reg(level) → reg(7) → reg(5) → CW(apply=0) → CW(apply=1).
+pub fn encode_apply_settings(spec: &ProtocolSpec, s: &Settings) -> Result<Vec<WireFrame>> {
+    time_rate(spec, s.time)?; // ETS → ошибка
+    let lvl_reg = if matches!(s.trgsrc, TrgSource::Ch2) {
+        spec.trig_level_reg_ch2
+    } else {
+        spec.trig_level_reg_ch1
+    };
+    Ok(vec![
+        write_register(spec, lvl_reg, s.trglevel),
+        write_register(spec, spec.ypos_reg_ch1, ypos_byte(spec, s.ypos1)),
+        write_register(spec, spec.ypos_reg_ch2, ypos_byte(spec, s.ypos2)),
+        cw_for(spec, s, false, false), // rate уже провалидирован выше
+        // apply=1 слове вендора стоит И b31(apply), И b29(строб оцифровки):
+        // золотая пара панели 0878 → A878. Без строба FPGA перестает
+        // оцифровывать после смены настроек (проверено живьём 11.12).
+        cw_for(spec, s, true, true),
+    ])
+}
+
+/// Только запись регистра уровня триггера: в залипшем состоянии прибора
+/// именно она перезапускает компаратор (голый CW-строб FPGA игнорит).
+pub fn encode_trig_level_reg(spec: &ProtocolSpec, s: &Settings) -> Result<WireFrame> {
+    time_rate(spec, s.time)?;
+    let lvl_reg = if matches!(s.trgsrc, TrgSource::Ch2) {
+        spec.trig_level_reg_ch2
+    } else {
+        spec.trig_level_reg_ch1
+    };
+    Ok(write_register(spec, lvl_reg, s.trglevel))
+}
+
+/// «Run» = вооружить непрерывный цикл: управляющее слово с apply=1.
+pub fn encode_run(spec: &ProtocolSpec, s: &Settings) -> Result<WireFrame> {
+    time_rate(spec, s.time)?;
+    Ok(cw_for(spec, s, true, false))
+}
+
+/// «Single» — то же вооружение; читатель заберёт один кадр.
+pub fn encode_single(spec: &ProtocolSpec, s: &Settings) -> Result<WireFrame> {
+    encode_run(spec, s)
+}
+
+/// «Stop» — управляющее слово с apply=0 (снять вооружение).
+/// TODO(protocol): подтвердить на живом приборе точную команду останова.
+pub fn encode_stop(spec: &ProtocolSpec, s: &Settings) -> Result<WireFrame> {
+    time_rate(spec, s.time)?;
+    Ok(cw_for(spec, s, false, false))
+}
+
+/// Инициализационный ритуал — эталонная трасса холодного запуска
+/// (11.12): `OpenEx(BY_SERIAL "YEL952TL")` → `FT_ResetDevice` →
+/// `SetBitMode(0x07,en=1)` → одиночные записи `FF FF FD F7` с `GetBitMode`
+/// между ними (после `FD` DONE=0, после `F7` DONE=1; на Linux GBM врёт —
+/// чтения только информационные). `FD`/`F7` — импульс PROGRAM линией AD1 и
+/// отпускание строба AD2 (FUN_004bbef8/FUN_004bbbb8); в новой модели DONE —
+/// не критерий, грузим ВСЕГДА. Бит-бэнг ПОСЛЕ ритуала остаётся включённым —
+/// в нём же грузится образ ([`encode_cw_image`], см. ftdi::PcsuUsb::open).
+/// Каждый байт — отдельная запись (не bulk!).
+pub fn encode_vendor_init(_spec: &ProtocolSpec) -> Vec<WireFrame> {
+    [0xFFu8, 0xFF, 0xFD, 0xF7]
+        .iter()
+        .map(|b| vec![*b])
+        .collect()
+}
+
+/// Эталонный Xilinx-битстрим вендора (ICA-контейнер, 54 977 байт; md5
+/// ec291ce2216947c86821224f731ceced), лежит рядом с кодом — драйвер не
+/// зависит от внешних файлов.
+pub const ST_M_BIT: &[u8] = include_bytes!("../assets/st_m.bit");
+
+/// Размер CONVERTED-образа прошивки в RAM вендора (DAT_005aa41c): ровно
+/// 54 910 байт; поток на шину = ×16 = 878 560 байт.
+pub const CW_IMAGE_LEN: usize = 54_910;
+
+/// Панель по умолчанию эталонной трассы (WinDso.ini): V/div оба канала 1V
+/// (индекс 1), Time/Div 1 ms (индекс 6, rate 0x78 — кадр 62–63 мс).
+pub const PANEL_DEFAULT_VDIV: u8 = 1;
+pub const PANEL_DEFAULT_TIME: u8 = 6;
+
+/// CONVERTED-образ прошивки из st_m.bit. Формула вскрыта побайтово 11.12 по
+/// дампу ОЗУ живого прибора (st_m_golden.cw, md5
+/// bdf75f191c8604dcc1be837991921e2e): пропустить 69 байт ICA-контейнера,
+/// перевернуть биты в каждом байте, дополнить двумя `0x00` → ровно
+/// [`CW_IMAGE_LEN`] байт. Начало: `FF FF FF FF 55 99 AA 66 …` (Xilinx
+/// преамбула + команда program). Это НЕ сам файл st_m.bit.
+pub fn gen_cw_image() -> Vec<u8> {
+    const _: () = assert!(ST_M_BIT.len() == 54_977); // 69 заголовок + 54 908 payload
+    let payload = &ST_M_BIT[69..];
+    let mut cw = Vec::with_capacity(CW_IMAGE_LEN);
+    for b in payload.iter().take(CW_IMAGE_LEN - 2) {
+        cw.push(b.reverse_bits());
+    }
+    cw.extend_from_slice(&[0x00, 0x00]); // паддинг до 54 910 (наблюдено в RAM)
+    cw
+}
+
+/// Настройки «панель по умолчанию» эталонной трассы: группа конфигурации
+/// 11.12 писала reg0=0x00 (уровень Ch1), reg7=0x77, reg5=0x7A — это
+/// калибровочные Y-позиции/уровень машины-эталона; триггер Ch1 по уровню,
+/// фронт ↑, обе кнопки DC.
+pub fn build_settings(vdiv: u8, time_idx: u8, trg_src: TrgSource) -> Settings {
+    Settings {
+        vdiv1: vdiv,
+        vdiv2: vdiv,
+        time: time_idx,
+        ypos1: -9, // reg7 = 0x77 из трассы
+        ypos2: -6, // reg5 = 0x7A из трассы
+        coup1: Coupling::Dc,
+        coup2: Coupling::Dc,
+        trgon: true,
+        trgsrc: trg_src,
+        trgedge: TrgEdge::Positive,
+        trglevel: 0, // reg0 = 0x00 из трассы
+    }
+}
+
+/// Кодировщик прошивки FPGA (FUN_004bbd68, точный): данные LSB-first, бит=1 →
+/// пара `FE FF`, бит=0 → пара `FA FB`; линия данных AD2 (бит2), тактовая AD0
+/// (бит0). Байт CONVERTED-образа → 16 байт шины; всего 54 910×16 = 878 560 =
+/// чанки трассы 26×32768 + 26592. Кормить [`gen_cw_image`]/st_m_golden.cw,
+/// НЕ сырой st_m.bit (бывший `encode_firmware_bitstream`: тот же код, input
+/// переосмыслен).
+pub fn encode_cw_image(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() * 16);
+    for byte in data {
+        for bit in 0..8 {
+            // LSB first
+            if (byte >> bit) & 1 == 1 {
+                out.extend_from_slice(&[0xFE, 0xFF]);
+            } else {
+                out.extend_from_slice(&[0xFA, 0xFB]);
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- дамп захвата
+
+/// Разбор пакета захвата: читаем РОВНО 8192 байта; `[0]` — ID пакета (мусор),
+/// остальные инвертируем (`~x`) и раскладываем de-interleave:
+/// `ch1[k]=b[2k]`, `ch2[k]=b[2k+1]`, k=0..4095.
+///
+/// Заголовка sample-rate в потоке НЕТ — fs/масштаб вычисляет драйвер
+/// (ПРОВЕРЕНО ЖИВЬЁМ: поток при 1 мс/дел = 821 КиБ/с = 4096/(10·t_div)).
+///
+/// Рассинхрон (финальная модель): при правильной загрузке образа пары `31 60`
+/// в потоке НЕТ вообще — это был заполнитель PROM-загрузчика. Пара в НАЧАЛЕ окна =
+/// сдвиг окна: кадр отбрасываем целиком (возвращаем `None`), драйвер делает
+/// полный дренаж и переввооружение. Выкидывать два байта из середины нельзя —
+/// развалится де-interleave каналов.
+///
+/// TODO(protocol-re): метрологический блок 144 байта идёт БЕЗ инверсии и с
+/// ОБРАТНЫМ порядком каналов (CH2 = чётные); ETS-поток: ID+512, пропуск 5
+/// байт, пары ~x. Оба формата — не здесь (захват real-time).
+/// TODO(protocol-re): после отброса ID остаётся 8191 байт — последний отсчёт
+/// CH2 дополняется нулём; эталонная трасса уточнит хвост пакета.
+pub fn decode_capture(buf: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if buf.len() < 8192 {
+        return None;
+    }
+    let payload = &buf[1..8192]; // [0] = ID пакета, отбрасываем
+    // ФИНАЛЬНАЯ модель (трасса 11.12): после загрузки SRAM-образа статусной
+    // пары `31 60` в потоке нет вовсе — её давал только PROM-заполнитель до
+    // загрузки. Пара в НАЧАЛЕ окна = рассинхрон/сдвиг: кадр отбрасываем
+    // целиком (None). ВНУТРЬ окна пару больше не фильтруем — вендорский
+    // FUN_00465dd0 декодирует вслепую; has_status_pair оставлен для тестов.
+    if payload.starts_with(&[crate::stream::STATUS_MARKER, crate::stream::STATUS_IDLE]) {
+        return None;
+    }
+    let mut ch1 = Vec::with_capacity(4096);
+    let mut ch2 = Vec::with_capacity(4096);
+    for k in 0..4096 {
+        let a = payload.get(k * 2).map(|b| !b).unwrap_or(0);
+        let b = payload.get(k * 2 + 1).map(|b| !b).unwrap_or(0);
+        ch1.push(a);
+        ch2.push(b);
+    }
+    Some((ch1, ch2))
+}
+
+/// Ищет сырую статусную пару `31 60` в потоке (признак рассинхрона окна).
+pub fn has_status_pair(payload: &[u8]) -> bool {
+    payload
+        .windows(2)
+        .any(|w| w[0] == crate::stream::STATUS_MARKER && w[1] == crate::stream::STATUS_IDLE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec() -> ProtocolSpec {
+        ProtocolSpec::default()
+    }
+
+    #[test]
+    fn register_frame_golden() {
+        // write_register(reg=7, data=0x80): word = 0x780
+        let f = write_register(&spec(), 7, 0x80);
+        assert_eq!(f.len(), 25); // трасса 11.12: FT_Write n=25, хвоста нет
+        assert_eq!(f[0], 0xFD);
+        assert_eq!(f[23], 0xFB);
+        assert_eq!(&f[24..25], &[0xFF]);
+        // MSB-first: биты 10..0 слова 0b111_1000_0000
+        let bits: Vec<u8> = (0..11).rev().map(|b| (0x780u16 >> b) as u8 & 1).collect();
+        for (i, d) in bits.iter().enumerate() {
+            assert_eq!(f[1 + i * 2], 0xFC | d);
+            assert_eq!(f[2 + i * 2], 0xFE | d);
+        }
+    }
+
+    /// ГЛАВНЫЙ GOLDEN: живой вендоров RUN (панель 50µs/div, CH1 50mV,
+    /// CH2 20mV, Trig Off, Src=Ext на проводе) — words 0xA27D4902 / 0x827D4902.
+    #[test]
+    fn golden_vendor_run_words() {
+        let s = Settings {
+            vdiv1: 5, // 50mV → e720=0x1e → wire 0x69 → &0x5F = 0x49
+            vdiv2: 6, // 20mV → e721=0x0e → wire 0x42 → &0x3F = 0x02
+            time: 10, // 50µs → rate 0x7D (измерено живьём)
+            trgsrc: TrgSource::Ext, // src=2 на проводе
+            trgon: false,           // b27=0
+            trgedge: TrgEdge::Positive,
+            ..Default::default()
+        };
+        let [f0, f1] = encode_rearm(&spec(), &s).unwrap();
+        assert_eq!(f0.len(), 66); // трасса 11.12: FT_Write n=66
+        assert_eq!(f1.len(), 66);
+        let (low0, high0) = decode_control_word(&spec(), &f0).unwrap();
+        let (low1, high1) = decode_control_word(&spec(), &f1).unwrap();
+        assert_eq!((high1, low1), (0xA27D, 0x4902), "CW со strobe=1");
+        assert_eq!((high0, low0), (0x827D, 0x4902), "CW со strobe=0");
+        // пары байтов старшего слова — буквально из трассы: d=1 → FF/FD,
+        // d=0 → FE/FC; бит15 (apply)=1 в обоих словах, бит14 (ETS)=0
+        assert_eq!(&f1[0..2], &[0xFF, 0xFD]); // b31 apply=1
+        assert_eq!(&f1[2..4], &[0xFE, 0xFC]); // b30 ETS=0
+    }
+
+    #[test]
+    fn ch_byte_masks_and_off_flags() {
+        let sp = spec();
+        // включённые каналы: wire-форма & маска
+        assert_eq!(ch_byte(&sp, 0, 5), 0x69 & 0x5F); // 0x49
+        assert_eq!(ch_byte(&sp, 1, 6), 0x42 & 0x3F); // 0x02
+        // выключенные: wire-форма | флаг OFF
+        let mut off = sp.clone();
+        off.ch_on = [false, false];
+        assert_eq!(ch_byte(&off, 0, 5), 0x69 | 0x10);
+        assert_eq!(ch_byte(&off, 1, 6), 0x42 | 0x20);
+        // без wire-формы — чистая таблица & маска
+        assert_eq!(ch_byte(&sp, 0, 0), 0x01 & 0x5F);
+        assert_eq!(ch_byte(&sp, 1, 8), 0x06 & 0x3F);
+    }
+
+    #[test]
+    fn control_word_golden_1v_1ms_ch1() {
+        // 1V/div (0x1B), 1ms (rate 0x78), CH1 (src=0), уровень вкл, apply=1
+        let f = control_word(
+            &spec(),
+            &CwParams {
+                ch1_byte: 0x1B,
+                ch2_byte: 0x1B,
+                rate: 0x78,
+                src_bits: 0,
+                lvl_en: true,
+                edge_bit: false,
+                ets: false,
+                strobe: false,
+                apply: true,
+            },
+        );
+        assert_eq!(f.len(), 66);
+        assert_eq!(f[64], 0xF7);
+        assert_eq!(f[65], 0xFF);
+        let (low, high) = decode_control_word(&spec(), &f).expect("разбор собственного кадра");
+        assert_eq!(low, 0x1B1B);
+        assert_eq!(high, 0x78 | (1 << 11) | (1 << 15)); // rate|lvl|apply
+        assert_eq!(&f[32..34], &[0xFE, 0xFC]); // MSB(low16)=0 → FE/FC
+    }
+
+    #[test]
+    fn ets_flag_sets_b30_and_or_0x80() {
+        let f = control_word(
+            &spec(),
+            &CwParams {
+                ch1_byte: 0x01,
+                ch2_byte: 0x01,
+                rate: 0x00,
+                src_bits: 2,
+                lvl_en: false,
+                edge_bit: false,
+                ets: true,
+                strobe: true,
+                apply: true,
+            },
+        );
+        let (low, high) = decode_control_word(&spec(), &f).unwrap();
+        assert_eq!(high >> 14 & 1, 1); // b30 ETS
+        assert_eq!(high & 0xFF, 0x80); // код развёртки |= 0x80
+        assert_eq!(low & 0xFF, 0x81); // CH2 |= 0x80
+    }
+
+    #[test]
+    fn edge_bit_inverts_for_ch2_source() {
+        assert!(!edge_bit(&spec(), TrgEdge::Positive, TrgSource::Ext)); // ↑=0 (наблюдение)
+        assert!(edge_bit(&spec(), TrgEdge::Negative, TrgSource::Ext)); // ↓=1
+        assert!(edge_bit(&spec(), TrgEdge::Positive, TrgSource::Ch2)); // инверсия при Ch2
+        assert!(!edge_bit(&spec(), TrgEdge::Negative, TrgSource::Ch2));
+    }
+
+    #[test]
+    fn apply_settings_sequence_order() {
+        let s = Settings::default(); // trglevel 127, src Ext → reg0; ypos 0 → 0x80
+        let frames = encode_apply_settings(&spec(), &s).unwrap();
+        assert_eq!(frames.len(), 5);
+        assert!(frames.iter().all(|f| f.len() == 25 || f.len() == 66));
+        assert_eq!(frames[0].len(), 25); // reg(level)
+        assert_eq!(frames[0][0], 0xFD);
+        // reg(7,pos1), reg(5,pos2)
+        let reg_of = |f: &[u8]| (f[1] & 1) << 2 | (f[3] & 1) << 1 | (f[5] & 1);
+        assert_eq!(reg_of(&frames[1]), 7);
+        assert_eq!(reg_of(&frames[2]), 5);
+        // два CW: apply=0 затем apply=1
+        let (_, h0) = decode_control_word(&spec(), &frames[3]).unwrap();
+        let (_, h1) = decode_control_word(&spec(), &frames[4]).unwrap();
+        assert_eq!(h0 >> 15, 0);
+        assert_eq!(h1 >> 15, 1);
+        // золотая пара вендора 0878→A878: во втором слове И apply, И строб b13(b29)
+        assert_eq!((h0 >> 13) & 1, 0);
+        assert_eq!((h1 >> 13) & 1, 1, "apply=1 слово обязано нести строб оцифровки");
+    }
+
+    #[test]
+    fn ets_indices_rejected() {
+        let s = Settings {
+            time: 16,
+            ..Default::default()
+        };
+        assert!(encode_apply_settings(&spec(), &s).is_err());
+        assert!(time_rate(&spec(), 14).is_ok());
+    }
+
+    #[test]
+    fn vdiv_table_exact_order() {
+        let sp = spec();
+        assert_eq!(
+            sp.vdiv_codes,
+            [0x01, 0x1B, 0x0B, 0x1D, 0x0D, 0x1E, 0x0E, 0x16, 0x06]
+        );
+        assert_eq!(vdiv_code(&sp, 0, 0), 0x01); // 2V
+        assert_eq!(vdiv_code(&sp, 1, 8), 0x06); // 5mV
+    }
+
+    #[test]
+    fn rate_ladder_live_confirmed() {
+        let sp = spec();
+        // живьём измерено: 7C=100µs (idx9), 7D=50µs (idx10), 7E=20µs (idx11)
+        assert_eq!(time_rate(&sp, 9).unwrap(), 0x7C);
+        assert_eq!(time_rate(&sp, 10).unwrap(), 0x7D);
+        assert_eq!(time_rate(&sp, 11).unwrap(), 0x7E);
+        assert_eq!(time_rate(&sp, 12).unwrap(), 0x40); // 10µs
+        assert_eq!(time_rate(&sp, 13).unwrap(), 0x20); // 5µs
+    }
+
+    #[test]
+    fn trg_source_bit_mapping() {
+        let sp = spec();
+        assert_eq!(trg_src_bits(&sp, TrgSource::Ch1), 0);
+        assert_eq!(trg_src_bits(&sp, TrgSource::Ch2), 1);
+        assert_eq!(trg_src_bits(&sp, TrgSource::Ext), 2);
+    }
+
+    #[test]
+    fn ypos_centered_at_0x80() {
+        let sp = spec();
+        assert_eq!(ypos_byte(&sp, 0), 0x80);
+        assert_eq!(ypos_byte(&sp, 127), 0xFF);
+        assert_eq!(ypos_byte(&sp, -128), 0x00);
+    }
+
+    #[test]
+    fn rearm_frames_toggle_strobe() {
+        let [f0, f1] = encode_rearm(&spec(), &Settings::default()).unwrap();
+        let (_, h0) = decode_control_word(&spec(), &f0).unwrap();
+        let (_, h1) = decode_control_word(&spec(), &f1).unwrap();
+        assert_eq!(h0 >> 13 & 1, 0); // CW(strobe=0) — пауза/ID-байт
+        assert_eq!(h1 >> 13 & 1, 1); // CW(strobe=1) — идёт кадр
+        assert_eq!(h1 >> 15, 1); // apply=1 на обеих фазах
+    }
+
+    #[test]
+    fn vendor_init_ritual_exact_bytes() {
+        // эталонная трасса 11.12: однобайтовые FF FF FD F7 в одной BB-сессии
+        // (DONE-проверки между ними — GetBitMode, не записи; после FD DONE=0,
+        // после F7 DONE=1)
+        let frames = encode_vendor_init(&spec());
+        assert_eq!(frames, vec![vec![0xFFu8], vec![0xFF], vec![0xFD], vec![0xF7]]);
+        assert!(frames.iter().all(|f| f.len() == 1));
+    }
+
+    #[test]
+    fn cw_image_lsb_first_pairs() {
+        // FUN_004bbd68: LSB-first; бит=1 → FE FF, бит=0 → FA FB
+        assert_eq!(
+            encode_cw_image(&[0b0000_0001]),
+            vec![
+                0xFE, 0xFF, // бит0=1
+                0xFA, 0xFB, 0xFA, 0xFB, 0xFA, 0xFB, 0xFA, 0xFB, 0xFA, 0xFB, 0xFA, 0xFB, 0xFA,
+                0xFB, // биты1..7=0
+            ]
+        );
+        let enc = encode_cw_image(&[0x80]);
+        for i in 0..7 {
+            assert_eq!(&enc[i * 2..i * 2 + 2], &[0xFA, 0xFB]); // биты0..6=0
+        }
+        assert_eq!(&enc[14..16], &[0xFE, 0xFF]); // бит7=1
+    }
+
+    #[test]
+    fn cw_image_expands_16_bytes_per_byte() {
+        assert_eq!(encode_cw_image(&[0u8; 100]).len(), 1600);
+    }
+
+    #[test]
+    fn status_pair_is_normal_stream_content() {
+        // `31 60` ВНУТРИ окна кадр не отбраковывает (вендор декодирует вслепую);
+        // после правильной загрузки пар в потоке нет вовсе, а в НАЧАЛЕ — это
+        // рассинхрон (см. leading_status_pair_is_desync_now).
+        let mut good = vec![0x5Au8];
+        for k in 0..4095u32 {
+            good.push(k as u8);
+            good.push((k as u8) ^ 0x10);
+        }
+        good.resize(8192, 0xFF); // ff-филлер в хвосте окна легален как данные
+        assert!(decode_capture(&good).is_some());
+
+        let mut bad = good.clone();
+        let at = 4000;
+        bad[1 + at] = 0x31;
+        bad[1 + at + 1] = 0x60;
+        assert!(decode_capture(&bad).is_some(), "31 60 внутри — нормальный кадр");
+        assert!(has_status_pair(&bad[1..]));
+    }
+
+    #[test]
+    fn capture_decode_inverts_and_deinterleaves() {
+        let mut buf = vec![0x5Au8];
+        for k in 0..4095u32 {
+            buf.push(k as u8); // сырой chA (декодер сам инвертирует)
+            buf.push((k as u8) ^ 0x10); // сырой chB
+        }
+        buf.resize(8192, 0x00);
+        let (ch1, ch2) = decode_capture(&buf).unwrap();
+        assert_eq!(ch1.len(), 4096);
+        assert_eq!(ch2.len(), 4096);
+        assert_eq!(ch1[0], !0u8);
+        assert_eq!(ch1[100], !(100u8));
+        assert_eq!(ch2[100], !((100u8) ^ 0x10));
+        assert_eq!(ch2[4095], 0); // хвост-дополнение (TODO живой захват)
+    }
+
+    #[test]
+    fn run_stop_single_frames() {
+        let s = Settings::default();
+        let r = encode_run(&spec(), &s).unwrap();
+        let st = encode_stop(&spec(), &s).unwrap();
+        assert_eq!(r.len(), 66);
+        assert_eq!(st.len(), 66);
+        let (_, hr) = decode_control_word(&spec(), &r).unwrap();
+        let (_, hs) = decode_control_word(&spec(), &st).unwrap();
+        assert_eq!(hr >> 15, 1);
+        assert_eq!(hs >> 15, 0);
+    }
+
+    // ---------------- новая модель 11.12: прошивка и дефолтная панель ----
+
+    /// Компактный MD5 для самопроверки эталона (тесты не тянут внешних crates).
+    /// Каноническая форма FF/GG/HH/II; сверена с RFC 1321 векторами в тесте.
+    fn md5_hex(data: &[u8]) -> String {
+        const K: [u32; 64] = [
+            0xd76a_a478, 0xe8c7_b756, 0x2420_70db, 0xc1bd_ceee, 0xf57c_0faf, 0x4787_c62a,
+            0xa830_4613, 0xfd46_9501, 0x6980_98d8, 0x8b44_f7af, 0xffff_5bb1, 0x895c_d7be,
+            0x6b90_1122, 0xfd98_7193, 0xa679_438e, 0x49b4_0821, 0xf61e_2562, 0xc040_b340,
+            0x265e_5a51, 0xe9b6_c7aa, 0xd62f_105d, 0x0244_1453, 0xd8a1_e681, 0xe7d3_fbc8,
+            0x21e1_cde6, 0xc337_07d6, 0xf4d5_0d87, 0x455a_14ed, 0xa9e3_e905, 0xfcef_a3f8,
+            0x676f_02d9, 0x8d2a_4c8a, 0xfffa_3942, 0x8771_f681, 0x6d9d_6122, 0xfde5_380c,
+            0xa4be_ea44, 0x4bde_cfa9, 0xf6bb_4b60, 0xbebf_bc70, 0x289b_7ec6, 0xeaa1_27fa,
+            0xd4ef_3085, 0x0488_1d05, 0xd9d4_d039, 0xe6db_99e5, 0x1fa2_7cf8, 0xc4ac_5665,
+            0xf429_2244, 0x432a_ff97, 0xab94_23a7, 0xfc93_a039, 0x655b_59c3, 0x8f0c_cc92,
+            0xffef_f47d, 0x8584_5dd1, 0x6fa8_7e4f, 0xfe2c_e6e0, 0xa301_4314, 0x4e08_11a1,
+            0xf753_7e82, 0xbd3a_f235, 0x2ad7_d2bb, 0xeb86_d391,
+        ];
+        const ORD: [[usize; 16]; 4] = [
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            [1, 6, 11, 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12],
+            [5, 8, 11, 14, 1, 4, 7, 10, 13, 0, 3, 6, 9, 12, 15, 2],
+            [0, 7, 14, 5, 12, 3, 10, 1, 8, 15, 6, 13, 4, 11, 2, 9],
+        ];
+        const SH: [[u32; 16]; 4] = [
+            [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22],
+            [5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20],
+            [4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23],
+            [6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21],
+        ];
+        // Цикл целей FF(a,b,c,d)→FF(d,a,b,c)→FF(c,d,a,b)→FF(b,c,d,a): a,d,c,b;
+        // args=(x,y,z) для F/G/H/I и регистр, к которому прибавляется результат
+        fn ff(x: u32, y: u32, z: u32) -> u32 { (x & y) | (!x & z) }
+        fn gg(x: u32, y: u32, z: u32) -> u32 { (x & z) | (!z & y) }
+        fn hh(x: u32, y: u32, z: u32) -> u32 { x ^ y ^ z }
+        fn ii(x: u32, y: u32, z: u32) -> u32 { y ^ (x | !z) }
+        let fns: [fn(u32, u32, u32) -> u32; 4] = [ff, gg, hh, ii];
+        let mut r = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+        let bit_len = (data.len() as u64).wrapping_mul(8);
+        let mut msg = data.to_vec();
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_le_bytes());
+        for chunk in msg.chunks(64) {
+            let mut m = [0u32; 16];
+            for i in 0..16 {
+                m[i] = u32::from_le_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+            }
+            let mut q = r;
+            for rnd in 0..4 {
+                for j in 0..16 {
+                    let tgt = [0usize, 3, 2, 1][j % 4];
+                    let args = match tgt {
+                        0 => (1, 2, 3), // a: x=b y=c z=d
+                        3 => (0, 1, 2), // d: x=a y=b z=c
+                        2 => (3, 0, 1), // c: x=d y=a z=b
+                        _ => (2, 3, 0), // b: x=c y=d z=a
+                    };
+                    let nv = q[tgt]
+                        .wrapping_add(fns[rnd](q[args.0], q[args.1], q[args.2]))
+                        .wrapping_add(m[ORD[rnd][j]])
+                        .wrapping_add(K[rnd * 16 + j])
+                        .rotate_left(SH[rnd][j]);
+                    q[tgt] = nv.wrapping_add(q[args.0]);
+                }
+            }
+            for k in 0..4 {
+                r[k] = r[k].wrapping_add(q[k]);
+            }
+        }
+        let mut s = String::new();
+        for w in r {
+            for byte in w.to_le_bytes() {
+                s.push_str(&format!("{byte:02x}"));
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn md5_helper_selfcheck() {
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+    }
+
+    /// ГЛАВНЫЙ GOLDEN прошивки: gen_cw_image(st_m.bit) == дампу ОЗУ вендора
+    /// st_m_golden.cw (md5 bdf75f191c8604dcc1be837991921e2e) байт-в-байт.
+    #[test]
+    fn cw_image_gen_matches_golden_ram_dump() {
+        let gen = gen_cw_image();
+        assert_eq!(gen.len(), CW_IMAGE_LEN);
+        // Xilinx PROM-поток: преамбула FF×4 + команда program 55 99 AA 66
+        assert_eq!(&gen[..8], &[0xFF, 0xFF, 0xFF, 0xFF, 0x55, 0x99, 0xAA, 0x66]);
+        assert_eq!(
+            md5_hex(&gen),
+            "bdf75f191c8604dcc1be837991921e2e",
+            "gen_cw_image != ожидаемый md5 эталонного CONVERTED"
+        );
+        // полный побайтовый свер с файлом, если он на месте (env — тот же
+        // PCSU_FIRMWARE_CW, что читает драйвер)
+        let path = std::env::var("PCSU_FIRMWARE_CW")
+            .unwrap_or_else(|_| "st_m_golden.cw".into());
+        match std::fs::read(&path) {
+            Ok(gold) => {
+                assert_eq!(gold.len(), CW_IMAGE_LEN);
+                assert_eq!(gen, gold, "gen_cw_image != {path} байт-в-байт");
+            }
+            Err(_) => eprintln!("cw_image_gen_matches_golden_ram_dump: файла {path} нет — сверка по md5-константе"),
+        }
+    }
+
+    #[test]
+    fn cw_image_encode_head_matches_trace() {
+        // первые 78 байт шины из первого FT_Write(n=32768) эталонной трассы
+        const TRACE_HEAD: [u8; 78] = [
+            0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF,
+            0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF,
+            0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF,
+            0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF,
+            0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF, 0xFE, 0xFF, 0xFA, 0xFB, 0xFE, 0xFF,
+            0xFA, 0xFB, 0xFE, 0xFF, 0xFA, 0xFB, 0xFE, 0xFF,
+        ];
+        let enc = encode_cw_image(&gen_cw_image());
+        assert_eq!(&enc[..78], &TRACE_HEAD[..], "голова потока != трасса");
+        // весь поток = чанки трассы 26×32768 + 26592 = 878 560 байт шины
+        assert_eq!(enc.len(), 878_560);
+    }
+
+    /// Golden дефолтной панели WinDso.ini из трассы: build_settings(1V,1ms,Ch1)
+    /// → low 0x2C58, high 0xA878/0x8878; регистры reg0=0x00, reg7=0x77, reg5=0x7A.
+    #[test]
+    fn cold_panel_default_golden_words() {
+        let s = build_settings(PANEL_DEFAULT_VDIV, PANEL_DEFAULT_TIME, TrgSource::Ch1);
+        let sp = ProtocolSpec::cold_start();
+        assert_eq!(ch_byte(&sp, 0, s.vdiv1), 0x2C, "CH1 1V без маскирования");
+        assert_eq!(ch_byte(&sp, 1, s.vdiv2), 0x58, "CH2 1V без маскирования");
+        let frames = encode_apply_settings(&sp, &s).unwrap();
+        // слово 11-битной регистровой команды (reg<<8|data), MSB-first
+        let word_of = |f: &[u8]| {
+            let mut w = 0u16;
+            for i in 0..11usize {
+                w |= ((f[1 + i * 2] & 1) as u16) << (10 - i);
+            }
+            w
+        };
+        assert_eq!(word_of(&frames[0]), 0x000, "reg0 (уровень Ch1) = 0x00");
+        assert_eq!(word_of(&frames[1]), 0x777, "reg7 data = 0x77");
+        assert_eq!(word_of(&frames[2]), 0x57A, "reg5 data = 0x7A");
+        // CW группы конфигурации: apply=0 без строба, затем apply=1 СО стробом
+        // (золотое A878; без b29 FPGA глохнет после смены настроек на лету)
+        assert_eq!(decode_control_word(&sp, &frames[3]), Some((0x2C58, 0x0878)));
+        assert_eq!(decode_control_word(&sp, &frames[4]), Some((0x2C58, 0xA878)));
+        // RUN-пара — золотые A878/8878 из трассы (54× и 51× кадров)
+        let [f_off, f_on] = encode_rearm(&sp, &s).unwrap();
+        assert_eq!(decode_control_word(&sp, &f_off), Some((0x2C58, 0x8878)));
+        assert_eq!(decode_control_word(&sp, &f_on), Some((0x2C58, 0xA878)));
+    }
+
+    #[test]
+    fn leading_status_pair_is_desync_now() {
+        // после загрузки образа `31 60` в начале окна = рассинхрон (None);
+        // внутри окна по-прежнему не фильтруем
+        let mut good = vec![0x5Au8];
+        for k in 0..4095u32 {
+            good.push(k as u8);
+            good.push((k as u8) ^ 0x10);
+        }
+        good.resize(8192, 0xFF);
+        assert!(decode_capture(&good).is_some());
+        let mut shifted = good.clone();
+        shifted[1] = 0x31;
+        shifted[2] = 0x60;
+        assert!(decode_capture(&shifted).is_none(), "31 60 в начале — None");
+    }
+}

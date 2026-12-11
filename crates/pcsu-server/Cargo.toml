@@ -1,0 +1,29 @@
+[package]
+name = "pcsu-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PCSU1000 HTTP+WebSocket server with embedded web UI"
+
+[[bin]]
+name = "pcsu"
+path = "src/main.rs"
+
+[features]
+default = ["usb", "sim"]
+usb = ["pcsu-core/usb"]
+mock-usb = ["pcsu-core/mock-usb"]
+sim = ["pcsu-core/sim"]
+
+[dependencies]
+pcsu-core = { path = "../pcsu-core", default-features = false }
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors"] }
+rust-embed = "8"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+anyhow = "1"
+open = "5"

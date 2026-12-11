@@ -1,0 +1,13 @@
+- insert:
+    - id: pcsu-scope-conn
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: pcsu
+        transport: streamable-http
+        url: http://192.168.0.110:8092/mcp
+        failOnStartupError: false
+    - id: pcsu-scope-mcp
+      name: '@local/pcsu-scope-mcp'
+      config:
+        ip: 192.168.0.110
+        port: 8092
