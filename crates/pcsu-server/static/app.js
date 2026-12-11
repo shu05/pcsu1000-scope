@@ -361,6 +361,26 @@ function drawTrace(chIdx){
   let nStart = Math.max(0, Math.floor(xToN(0)));
   let nEnd = Math.min(NPTS-1, Math.ceil(xToN(W)));
   if(nEnd <= nStart) { ctx.shadowBlur=0; return; }
+  // Когда на экран приходится меньше ~1.2 отсчёта на пиксель (зум крупнее
+  // разрешения оцифровки), колоночный min-max рассыпается штрихами: плоские
+  // куски на одном шаге АЦП + редкие вертикальные прыжки. Классический
+  // осциллограф так не рисует — при таком зуме соединяем сами отсчёты
+  // непрерывной полилинией по субпиксельным X. Штрихов не будет никогда.
+  const spp = (nEnd - nStart + 1) / (W + 1);   // отсчётов на пиксель
+  if(spp < 1.2){
+    const n0 = xToN(0), nW = xToN(W), k = W / Math.max(1e-9, nW - n0);
+    ctx.beginPath();
+    for(let j=nStart; j<=nEnd; j++){
+      const px = (j - n0) * k;
+      const y = Math.max(-4, Math.min(H+4, countsToY(counts[j], chIdx)));
+      if(j===nStart) ctx.moveTo(px+.5, y); else ctx.lineTo(px+.5, y);
+    }
+    ctx.stroke(); ctx.shadowBlur = 0;
+    const yg0 = countsToY(frame.gnd, chIdx);
+    if(yg0>-2&&yg0<H+2){ ctx.fillStyle=ctx.strokeStyle; ctx.font="10px monospace";
+      ctx.fillText("⏚", 2, Math.max(10,Math.min(H-2,yg0-3))); }
+    return;
+  }
   let i = nStart, prevMin=null, prevMax=null;
   for(let px=0; px<=W; px++){
     const nx = xToN(px);
