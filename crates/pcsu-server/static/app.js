@@ -82,6 +82,7 @@ async function pollStatus(){
     streamFps = s.stream_fps ?? 0; statusAge = s.frame_age_ms;
     $("st-fps").textContent = streamFps ? streamFps.toFixed(1) : "—";
     $("st-age").textContent = (s.frame_age_ms ?? "—");
+    trigLevelLabel();
     $("conn-info").textContent = (s.backend||"") + " · v" + (s.version||"?");
     if(!ui.offline && Date.now() - ui.lastPostTs > 3000 && s.vdiv1 !== undefined){
       cfg = {vdiv1:s.vdiv1,vdiv2:s.vdiv2,time:s.time,ypos1:s.ypos1,ypos2:s.ypos2,
@@ -161,6 +162,21 @@ function effTPerDiv(){ return TIME_S[cfg.time] / ui.hz; }
 // сторону, независимо от V/div и зума. Регистру прибора достаётся лишь
 // урезанная копия в counts (сам он данные не двигает — проверено).
 function voltsPerCount(){ return (frame ? frame.fsmv : 1000) / 256 / 1000; }
+function trigSrcCh(){ return cfg.trgsrc === 2 ? 0 : cfg.trgsrc; }   // EXT рисуем по шкале CH1
+function fmtVolt(v){ return Math.abs(v) < 0.095 ? (v*1000).toFixed(0)+" mV" : v.toFixed(3)+" V"; }
+function trigLevelInfo(){
+  const gnd = frame ? frame.gnd : 128;
+  const volts = (cfg.trglevel - gnd) * voltsPerCount();
+  let divs = null;
+  if(frame) divs = (H/2 - countsToY(cfg.trglevel, trigSrcCh())) / ppdY; // над серединой сетки
+  return {volts, divs};
+}
+function trigLevelLabel(){
+  const t = trigLevelInfo();
+  let s = cfg.trglevel + " · " + fmtVolt(t.volts);
+  if(t.divs !== null) s += " · " + (t.divs>=0?"+":"") + t.divs.toFixed(1) + " \u0434ел";
+  $("ro-level").textContent = s;
+}
 function posOffPx(ch){ return - ui.posV[ch] / effVPerDiv(ch) * ppdY; }
 function posField(ch){ const el=$("ro-pos"+ch); if(document.activeElement!==el) el.value=fmtV(ui.posV[ch]); }
 function setPosFromText(ev,ch){                 // ручной ввод позиции в вольтах/делений
@@ -344,7 +360,10 @@ function drawTrigMarker(){
   ctx.save(); ctx.setLineDash([6,4]); ctx.strokeStyle=COL.trig; ctx.lineWidth=1;
   ctx.beginPath(); ctx.moveTo(0,y+.5); ctx.lineTo(W,y+.5); ctx.stroke(); ctx.restore();
   ctx.fillStyle=COL.trig; ctx.font="11px monospace";
-  ctx.fillText("TRIG L="+cfg.trglevel+(cfg.trgedge?" ▲":" ▼"), W-118, Math.max(12,Math.min(H-4,y-4)));
+  const ti = trigLevelInfo();
+  const tl = "TRIG " + (ti.divs!==null ? ((ti.divs>=0?"+":"")+ti.divs.toFixed(1)+" дел") : fmtVolt(ti.volts))
+           + (cfg.trgedge?" ▲":" ▼");
+  ctx.fillText(tl, W-150, Math.max(12,Math.min(H-4,y-4)));
 }
 
 function drawCornerReadouts(){
@@ -785,7 +804,7 @@ function syncPanel(){
   $("ro-vdiv0").textContent=VDIV_LABELS[cfg.vdiv1]; $("ro-vdiv1").textContent=VDIV_LABELS[cfg.vdiv2];
   posField(0); posField(1);
   $("ro-time").textContent=TIME_LABELS[cfg.time]+(ui.hz>1? " (÷"+ui.hz+")":"");
-  $("ro-level").textContent=cfg.trglevel;
+  trigLevelLabel();
   // зум-индикаторы и расширение диапазона сдвига при горизонтальном зуме
   $("ro-z0").textContent="×"+ui.vz[0]; $("ro-z1").textContent="×"+ui.vz[1]; $("ro-zh").textContent="×"+ui.hz;
   refreshShiftUI();
@@ -808,7 +827,7 @@ function wirePanel(){
   $("ro-pos0").onchange=e=>setPosFromText(e,0);
   $("ro-pos1").onchange=e=>setPosFromText(e,1);
   const lvlDeb = debounce(v=>patchCfg({trglevel:v}),150);
-  $("trglevel").oninput=e=>{cfg.trglevel=+e.target.value;$("ro-level").textContent=e.target.value;lvlDeb(+e.target.value);};
+  $("trglevel").oninput=e=>{cfg.trglevel=+e.target.value;trigLevelLabel();lvlDeb(+e.target.value);};
   $("trgon").onchange=e=>patchCfg({trgon:e.target.checked});
   $("eye0").onclick=()=>{ui.vis[0]=!ui.vis[0];syncPanel();};
   $("eye1").onclick=()=>{ui.vis[1]=!ui.vis[1];syncPanel();};
