@@ -104,6 +104,7 @@ pub async fn config(
     let cur = app.settings_now();
     let mut next = merge(&cur, &patch);
     next.validate();
+    next.clamp_realtime();
     *app.settings.lock().unwrap() = next.clone();
     app.cfg_pending
         .store(true, std::sync::atomic::Ordering::Relaxed);

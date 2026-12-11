@@ -173,7 +173,7 @@ function trigLevelInfo(){
 }
 function trigLevelLabel(){
   const t = trigLevelInfo();
-  let s = cfg.trglevel + " · " + fmtVolt(t.volts);
+  let s = fmtVolt(t.volts);
   if(t.divs !== null) s += " · " + (t.divs>=0?"+":"") + t.divs.toFixed(1) + " \u0434ел";
   $("ro-level").textContent = s;
 }

@@ -130,6 +130,7 @@ impl Settings {
         self.vdiv1 = self.vdiv1.min(VDIV_MV_PER_DIV.len() as u8 - 1);
         self.vdiv2 = self.vdiv2.min(VDIV_MV_PER_DIV.len() as u8 - 1);
         self.time = self.time.min(TIME_T_PER_DIV_S.len() as u8 - 1);
+
         self.trglevel = self.trglevel.min(TRG_LEVEL_MAX);
         // i8 сам по себе −128..=127 — YPosition валиден всегда.
     }
@@ -137,6 +138,15 @@ impl Settings {
     /// Секунд на деление по текущему индексу time.
     pub fn t_per_div_s(&self) -> f64 {
         TIME_T_PER_DIV_S[self.time as usize]
+    }
+
+    /// ETS (15..=18) первой версией не кодируется в регистры: чтобы выбор ETS
+    /// не ломал каждое последующее применение, путь к реальному прибору
+    /// откатывает развёртку на самую быструю реальную (индекс 14, 2 мкс/дел).
+    pub fn clamp_realtime(&mut self) {
+        if self.time >= ETS_FIRST_INDEX {
+            self.time = ETS_FIRST_INDEX - 1;
+        }
     }
 
     /// true, если выбран ETS-диапазон (15..=18).
