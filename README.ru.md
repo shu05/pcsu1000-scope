@@ -44,7 +44,7 @@ PCSU1000**. Один небольшой бинарник `pcsu` раздаёт �
 
 ```bash
 # готовый бинарник из Releases
-wget https://github.com/shu05/pcsu1000-scope/releases/download/v0.1.0/pcsu-v0.1.0-linux-x86_64
+wget https://github.com/shu05/pcsu1000-scope/releases/download/v0.2.0/pcsu-v0.2.0-linux-x86_64
 chmod +x pcsu-v0.1.0-linux-x86_64 && sudo mv pcsu-v0.1.0-linux-x86_64 /usr/local/bin/pcsu
 
 # разрешить доступ обычному пользователю (idVendor 10cf, idProduct 1000)
@@ -104,6 +104,7 @@ pcsu serve --sim
 - `POST /api/config` — частичный патч настроек (индексы регистровой карты FPGA)
 - `POST /api/run | /api/stop | /api/single` — управление захватом
 - `GET /api/frame?format=json|raw&single=1` — последний кадр или принудительный одиночный захват
+- `GET/POST /api/ui` — общее экранное состояние (режим, зум, курсоры, SA): страница и MCP-агент синхронны
 - `GET /ws` — бинарный поток кадров (магический байт `P`, seq, fs, полный масштаб, земля, две байтовые плоскости каналов)
 
 ## MCP для агентов
@@ -111,7 +112,9 @@ pcsu serve --sim
 `POST http://<host>:8092/mcp` понимает JSON-RPC 2.0 (MCP Streamable HTTP, без
 сессий). Инструменты: `scope_status`, `scope_info`, `scope_configure`,
 `scope_control`, `scope_capture` (измерения + точки сигнала), `scope_spectrum`
-(БПФ на сервере), `scope_wait` (ожидание триггера). Полная инструкция с
+(БПФ на сервере с выбором окна), `scope_wait` (ожидание триггера) и
+`scope_ui` — полное управление экраном: режим, зум, курсоры, настройки SA,
+Auto/Fit; браузерная картинка следует за каждой командой агента и наоборот. Полная инструкция с
 примерами: [docs/mcp-guide.ru.md](docs/mcp-guide.ru.md).
 
 Рядом в репозитории лежит готовый [плагин DeepSeek Harness](dsh-plugin/):

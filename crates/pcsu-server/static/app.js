@@ -1073,3 +1073,90 @@ $("btn-rec").onclick=()=>{
     $("btn-rec").textContent="Stop"; $("btn-rec").classList.add("live");
   } else rec.stop();
 };
+
+// ---------- Синхронизация экранного состояния с сервером ----------
+// Канон UiState живит на сервере (ui.rs): страница забирает его GET'ом,
+// изменения шлёт POST'ом; MCP-агент правит тот же самый UiState инструментом
+// scope_ui. Локальные действия пользователя имеют тихое окно 1.5 с, чтобы
+// свежая команда агента не затиралась эхом нашей же отправки.
+const uiModes=["scope","sa","spectro"];
+let uiRev=-1, uiLocal=Date.now(), uiSent="", uiApplying=false, uiTouched=false, uiPending=null;
+function touchUi(){ uiLocal=Date.now(); uiTouched=true; }
+for(const t of ["pointerdown","wheel","keydown","input","change"])
+  document.addEventListener(t, touchUi, true);
+function uiSnap(){ return {
+  mode: uiModes.indexOf(ui.mode), vis:[ui.vis[0],ui.vis[1]], active_ch:ui.activeCh,
+  hz:ui.hz, vz:[ui.vz[0],ui.vz[1]],
+  vpan:[Math.round(ui.vPanPx[0]),Math.round(ui.vPanPx[1])],
+  shift_n:Math.round(ui.shiftN),
+  posv:[+ui.posV[0].toFixed(3), +ui.posV[1].toFixed(3)],
+  phosphor:!!ui.phosphor, cursors_on:!!ui.cursorsOn,
+  cur:{xi1:Math.round(ui.cur.x1), xi2:Math.round(ui.cur.x2),
+       yi1:Math.round(ui.cur.y1), yi2:Math.round(ui.cur.y2)},
+  sa:{win_idx:sa.winIdx, div_idx:sa.divIdx, log_x:!!sa.logX, unit:sa.unit,
+      peak:!!sa.peak, avg_pct:sa.avgPct, ref:+sa.ref.toFixed(1), auto_ref:!!sa.autoRef},
+};}
+function setSeg(id,idx){ const el=$(id); if(!el) return;
+  for(const b of el.children) b.classList.toggle("on", +b.dataset.i===idx); }
+function applyUi(d){
+  uiApplying=true;
+  try{
+    if(typeof d.mode==="number" && uiModes[d.mode] && uiModes[d.mode]!==ui.mode) setMode(uiModes[d.mode]);
+    if(Array.isArray(d.vis)){ ui.vis=[!!d.vis[0], !!d.vis[1]]; }
+    if(typeof d.hz==="number"){ ui.hz=Math.max(1,Math.min(1000,+d.hz||1)); }
+    if(Array.isArray(d.vz)){ ui.vz=[clampZoom(d.vz[0]), clampZoom(d.vz[1])]; }
+    if(Array.isArray(d.vpan)){ ui.vPanPx=[+d.vpan[0]||0, +d.vpan[1]||0]; }
+    if(Number.isFinite(d.shift_n)){ ui.shiftN=Math.round(d.shift_n); refreshShiftUI(); }
+    if(Array.isArray(d.posv)){ ui.posV=[+d.posv[0]||0, +d.posv[1]||0]; syncPosRegs(); }
+    if(typeof d.phosphor==="boolean"){ ui.phosphor=d.phosphor; $("chk-phosphor").checked=d.phosphor; }
+    if(typeof d.cursors_on==="boolean"){ ui.cursorsOn=d.cursors_on; $("chk-cursors").checked=d.cursors_on; if(!d.cursors_on)$("cursor-readout").textContent=""; }
+    if(d.cur){ const c=d.cur;
+      const zi=(v,d)=>Number.isFinite(+v)?Math.round(+v):d;
+      ui.cur={x1:zi(c.xi1,ui.cur.x1), x2:zi(c.xi2,ui.cur.x2), y1:zi(c.yi1,ui.cur.y1), y2:zi(c.yi2,ui.cur.y2)};
+      ui.sel=null;
+    }
+    if(d.sa){ const q=d.sa; let dirtyWin=false;
+      if(typeof q.win_idx==="number" && q.win_idx!==sa.winIdx){ sa.winIdx=q.win_idx&3; dirtyWin=true; setSeg("sawin",sa.winIdx); }
+      if(typeof q.div_idx==="number"){ sa.divIdx=Math.min(2,q.div_idx|0); setSeg("sadiv",sa.divIdx); }
+      if(typeof q.log_x==="boolean"){ sa.logX=q.log_x; setSeg("sax", q.log_x?1:0); }
+      if(typeof q.unit==="number" && q.unit!==sa.unit){ sa.unit=q.unit&1; setSeg("saunit",sa.unit); updateRefLabel(); }
+      if(typeof q.peak==="boolean"){ sa.peak=q.peak; $("sa-peak").checked=q.peak; }
+      if(Number.isFinite(q.avg_pct)){ sa.avgPct=Math.max(0,Math.min(95,q.avg_pct|0)); $("rng-avg").value=String(sa.avgPct); $("ro-avg").textContent=sa.avgPct+"%"; }
+      if(Number.isFinite(q.ref)){ sa.ref=Math.max(-160,Math.min(80,+q.ref)); $("rng-ref").value=String(sa.ref); updateRefLabel(); }
+      if(typeof q.auto_ref==="boolean"){ sa.autoRef=q.auto_ref; $("chk-refauto").checked=q.auto_ref; }
+      if(dirtyWin){ sa.init=[false,false]; sa.cacheSeq=[-1,-1]; }
+    }
+    syncPanel();
+    if(d.cmd==="auto") doAuto(false);
+    else if(d.cmd==="fit") doAuto(true);
+    else if(d.cmd==="reset_cursors"){ Object.assign(ui.cur, cursorDefaults()); ui.sel=null; }
+    if(d.cmd) fetch("/api/ui",{method:"POST",headers:{"content-type":"application/json"},body:'{"cmd":null}'}).catch(()=>{});
+    uiSent=JSON.stringify(uiSnap());   // не отправлять эхом то, что только что приняли
+  } finally { uiApplying=false; }
+}
+function clampZoom(v){ v=+v||1; return Math.max(1,Math.min(1000,v)); }
+async function uiPull(){
+  try{
+    const r=await fetch("/api/ui"); if(!r.ok) return;
+    const d=await r.json();
+    if(d.rev!==uiRev){ uiRev=d.rev; uiPending=d; }
+    // патч, пришедший во время тихого окна, не выбрасываем — применяем,
+    // как только пользователь угомонится
+    if(uiPending && Date.now()-uiLocal>1500 && !uiApplying){
+      const p=uiPending; uiPending=null; applyUi(p); }
+  }catch(e){/* сервер моргнул */}
+}
+async function uiPush(){
+  // до первого касания пользователя страница — ведомая: серверный UiState
+  // авторитетен (его мог поменять MCP-агент), свой дефолт не навязываем
+  if(uiApplying || !uiTouched) return;
+  const s=JSON.stringify(uiSnap());
+  if(s===uiSent) return;
+  uiSent=s;
+  try{ const r=await fetch("/api/ui",{method:"POST",headers:{"content-type":"application/json"},body:s});
+    if(r.ok){ const d=await r.json(); uiRev=d.rev; } }
+  catch(e){ uiSent=""; }
+}
+setInterval(uiPull, 600);
+setInterval(uiPush, 800);
+uiPull();

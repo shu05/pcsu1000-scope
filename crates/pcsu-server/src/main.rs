@@ -14,6 +14,7 @@ mod assets;
 mod port;
 mod state;
 mod mcp;
+mod ui;
 mod ws;
 
 use std::sync::Arc;

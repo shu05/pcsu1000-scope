@@ -41,7 +41,7 @@ single-board computer. No vendor software, no native GUI, no telemetry.
 
 ```bash
 # prebuilt binary from Releases
-wget https://github.com/shu05/pcsu1000-scope/releases/download/v0.1.0/pcsu-v0.1.0-linux-x86_64
+wget https://github.com/shu05/pcsu1000-scope/releases/download/v0.2.0/pcsu-v0.2.0-linux-x86_64
 chmod +x pcsu-v0.1.0-linux-x86_64 && sudo mv pcsu-v0.1.0-linux-x86_64 /usr/local/bin/pcsu
 
 # let non-root users touch the device (idVendor 10cf, idProduct 1000)
@@ -101,6 +101,7 @@ pcsu serve --sim
 - `POST /api/config` — partial settings patch (indices of the FPGA register map)
 - `POST /api/run | /api/stop | /api/single` — acquisition control
 - `GET /api/frame?format=json|raw&single=1` — last or forced single capture
+- `GET/POST /api/ui` — shared screen state (mode, zoom, cursors, SA): the page and MCP agents keep it in sync
 - `GET /ws` — binary frame stream (magic `P`, seq, fs, full scale, ground, two byte planes)
 
 ## MCP for agents
@@ -108,7 +109,9 @@ pcsu serve --sim
 `POST http://<host>:8092/mcp` speaks JSON-RPC 2.0 (MCP Streamable HTTP,
 stateless). Tools: `scope_status`, `scope_info`, `scope_configure`,
 `scope_control`, `scope_capture` (measurements + samples), `scope_spectrum`
-(server-side FFT), `scope_wait` (trigger wait). Full description with examples:
+(server-side FFT with selectable window), `scope_wait` (trigger wait) and
+`scope_ui` — full control of the screen: mode, zoom, cursors, SA settings,
+Auto/Fit; the browser view follows every agent command and vice versa. Full description with examples:
 [docs/mcp-guide.en.md](docs/mcp-guide.en.md).
 
 A ready-made [DeepSeek Harness plugin](dsh-plugin/) ships in this repository:

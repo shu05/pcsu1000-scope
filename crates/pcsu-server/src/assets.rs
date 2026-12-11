@@ -53,6 +53,7 @@ pub fn router(app: App) -> Router {
         .route("/api/stop", post(api::stop))
         .route("/api/single", post(api::single))
         .route("/api/frame", get(api::frame))
+        .route("/api/ui", get(api::get_ui).post(api::post_ui))
         .route("/ws", get(crate::ws::upgrade))
         .route("/mcp", post(mcp::handle).get(mcp::describe))
         .route("/", any(|| async { static_file(Path("index.html".into())).await }))

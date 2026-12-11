@@ -125,9 +125,23 @@ fn tools_spec() -> Vec<Value> {
             "ch":{"type":"string","enum":["ch1","ch2","both"],"default":"both"},
             "samples":{"type":"integer","minimum":0,"maximum":4096,"default":0},
             "single":{"type":"boolean","default":false,"description":"принудительно один захват вместо последнего кадра потока"}}))}),
-        json!({"name":"scope_spectrum","description":"БПФ 4096 (Hann) текущего кадра: пики в дБ мкВ, верхние тона, даунсэмплированный спектр.","inputSchema":obj(json!({
+        json!({"name":"scope_spectrum","description":"БПФ 4096 текущего кадра: пики в дБ мкВ, верхние тона, даунсэмплированный спектр. Окно: rect|hamming|blackman, по умолчанию — как на странице (обычно hann).","inputSchema":obj(json!({
             "ch":{"type":"string","enum":["ch1","ch2"],"default":"ch1"},
-            "peaks":{"type":"integer","minimum":1,"maximum":20,"default":5}}))}),
+            "peaks":{"type":"integer","minimum":1,"maximum":20,"default":5},
+            "window":{"type":"string","enum":["rect","hann","hamming","blackman"]}}))}),
+        json!({"name":"scope_ui","description":"Экранное состояние осциллографа (общее для веб-страницы и агента): режим, зум, панорама, позиции, курсоры, настройки SA/водопада. Пустые аргументы — прочитать; патч — изменить (страница подхватит сама). cmd: auto|fit|reset_cursors — выполнить экранные кнопки.","inputSchema":obj(json!({
+            "mode":{"type":"integer","minimum":0,"maximum":2,"description":"0=SCOPE 1=SA 2=SPECTRO"},
+            "vis":{"type":"array","items":{"type":"boolean"},"minItems":2,"maxItems":2},
+            "hz":{"type":"number","minimum":1,"maximum":1000},
+            "vz":{"type":"array","items":{"type":"number","minimum":1,"maximum":1000},"minItems":2,"maxItems":2},
+            "vpan":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2},
+            "shift_n":{"type":"integer","description":"сдвиг окна в отсчётах (1 деление = 409.6 отсчёта)"},
+            "posv":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2,"description":"позиция каналов в вольтах"},
+            "phosphor":{"type":"boolean"},
+            "cursors_on":{"type":"boolean"},
+            "cur":{"type":"object","properties":{"xi1":{"type":"integer"},"xi2":{"type":"integer"},"yi1":{"type":"integer"},"yi2":{"type":"integer"}},"description":"курсоры: X — номер отсчёта 0..4095 (1024=триггер), Y — counts 0..255","additionalProperties":false},
+            "sa":{"type":"object","properties":{"win":{"type":"string","enum":["rect","hann","hamming","blackman"]},"div_idx":{"type":"integer","minimum":0,"maximum":2},"log_x":{"type":"boolean"},"unit":{"type":"integer","minimum":0,"maximum":1},"peak":{"type":"boolean"},"avg_pct":{"type":"integer","minimum":0,"maximum":95},"ref":{"type":"number"},"auto_ref":{"type":"boolean"}},"additionalProperties":false},
+            "cmd":{"type":"string","enum":["auto","fit","reset_cursors"]}}))}),
         json!({"name":"scope_wait","description":"Подождать новый кадр (триггер/поток) до таймаута; полезен после single или при等待 срабатывания.","inputSchema":obj(json!({
             "timeout_ms":{"type":"integer","minimum":100,"maximum":30000,"default":5000}}))}),
     ]
@@ -239,7 +253,22 @@ async fn call_tool(app: &App, name: &str, args: &Value) -> Result<Value, String>
                 _ => &frame.ch1,
             };
             let want_peaks = args.get("peaks").and_then(Value::as_u64).unwrap_or(5).clamp(1, 20) as usize;
-            Ok(spectrum(data, &frame, want_peaks))
+            let win_idx = match args.get("window").and_then(Value::as_str) {
+                Some(w) => crate::ui::SA_WINDOWS.iter().position(|n| *n == w).unwrap_or(1) as u8,
+                None => app.ui.lock().unwrap().sa.win_idx,
+            };
+            Ok(spectrum(data, &frame, want_peaks, win_idx))
+        }
+        "scope_ui" => {
+            let mut u = app.ui.lock().unwrap();
+            let has_patch = args.as_object().map(|o| !o.is_empty()).unwrap_or(false);
+            let mut applied = false;
+            if has_patch && u.patch(args) {
+                u.rev += 1;
+                applied = true;
+            }
+            let state = u.to_json();
+            Ok(json!({"state": state, "applied": applied}))
         }
         "scope_wait" => {
             if app.is_offline() {
@@ -465,21 +494,33 @@ fn fft(re: &mut [f64], im: &mut [f64]) {
     }
 }
 
-fn spectrum(data: &[u8], f: &pcsu_core::frame::Frame, want_peaks: usize) -> Value {
+fn spectrum(data: &[u8], f: &pcsu_core::frame::Frame, want_peaks: usize, win_idx: u8) -> Value {
     let n = data.len().next_power_of_two();
     if n < 64 || f.sample_rate_hz <= 0.0 {
         return json!({"error": "кадр непригоден для БПФ"});
     }
     let mut re = vec![0f64; n];
     let mut im = vec![0f64; n];
-    // Hann (периодический), как в веб-интерфейсе; когерентное усиление 0.5
+    // окно БПФ как в панели SPECTRUM: 0=RECT 1=HANN 2=HAMM 3=BLACKM
+    let cg = match win_idx {
+        0 => 1.0,
+        1 => 0.5,
+        2 => 0.54,
+        _ => 0.42,
+    };
     for i in 0..data.len() {
-        let w = 0.5 * (1.0 - ((std::f64::consts::TAU * i as f64) / n as f64).cos());
+        let x = (std::f64::consts::TAU * i as f64) / n as f64;
+        let w = match win_idx {
+            0 => 1.0,
+            1 => 0.5 * (1.0 - x.cos()),
+            2 => 0.54 - 0.46 * x.cos(),
+            _ => 0.42 - 0.5 * x.cos() + 0.08 * (2.0 * x).cos(),
+        };
         re[i] = volt(data[i], f) * w;
     }
     fft(&mut re, &mut im);
     let df = f.sample_rate_hz / n as f64;
-    let amp = |k: usize| -> f64 { (re[k].hypot(im[k])) * 2.0 / (n as f64 * 0.5) }; // амплитуда синуса, В
+    let amp = |k: usize| -> f64 { (re[k].hypot(im[k])) * 2.0 / (n as f64 * cg) }; // амплитуда синуса, В
     let db = |k: usize| -> f64 {
         let vrms = amp(k) / std::f64::consts::SQRT_2;
         (20.0 * (vrms / 1e-6).max(1e-9).log10() * 10.0).round() / 10.0

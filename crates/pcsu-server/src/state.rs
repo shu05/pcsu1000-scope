@@ -75,6 +75,8 @@ pub struct Shared {
     /// Будит читателя кадров при run/single.
     pub wake: Notify,
     pub stats: Mutex<StreamStats>,
+    /// Экранное состояние (режим/зум/курсоры/SA) — общее для страницы и MCP.
+    pub ui: Mutex<crate::ui::UiState>,
     pub host: String,
     pub port: u16,
 }
@@ -92,6 +94,7 @@ impl Shared {
             bus,
             wake: Notify::new(),
             stats: Mutex::new(StreamStats::default()),
+            ui: Mutex::new(crate::ui::UiState::new()),
             host: "0.0.0.0".into(),
             port: 8080,
         }

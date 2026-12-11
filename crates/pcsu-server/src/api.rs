@@ -151,6 +151,25 @@ pub async fn single(State(app): State<App>) -> Reply {
     exec_cmd(&app, |d| async move { d.single().await }, pcsu_core::device::RunState::Single).await
 }
 
+/// Экранное состояние (режим, зум, курсоры, SA) — канон для страницы и MCP.
+pub async fn get_ui(State(app): State<App>) -> Json<serde_json::Value> {
+    Json(app.ui.lock().unwrap().to_json())
+}
+
+/// Частичный патч экранного состояния; rev растёт только при реальном
+/// изменении, чтобы браузер не гонял пустые обновления.
+pub async fn post_ui(
+    State(app): State<App>,
+    Json(body): Json<serde_json::Value>,
+) -> Json<serde_json::Value> {
+    let mut u = app.ui.lock().unwrap();
+    if u.patch(&body) {
+        u.rev += 1;
+    }
+    let out = u.to_json();
+    Json(out)
+}
+
 async fn exec_cmd<F, Fut>(app: &App, f: F, new_state: pcsu_core::device::RunState) -> Reply
 where
     F: FnOnce(Arc<pcsu_core::AsyncDevice>) -> Fut,
