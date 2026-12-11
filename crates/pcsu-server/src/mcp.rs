@@ -173,17 +173,20 @@ async fn call_tool(app: &App, name: &str, args: &Value) -> Result<Value, String>
             let cur = app.settings_now();
             let mut next = api::merge(&cur, &patch);
             next.validate();
-            let dev = app.dev.clone().unwrap();
-            match dev.apply_settings(next).await {
-                Ok(applied) => {
-                    *app.settings.lock().unwrap() = applied.clone();
-                    Ok(json!({"ok": true, "settings": applied, "human_scales": human_scales(&applied)}))
-                }
-                Err(e) => Err(format!("не принято: {}", e.reason())),
-            }
+            // тот же коалесинг, что и у REST: слияние + отложенная единственная
+            // запись; быстрые подряд configure-вызовы не затыкают захват
+            *app.settings.lock().unwrap() = next.clone();
+            app.cfg_pending
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(json!({"ok": true, "queued": true, "settings": next,
+                      "human_scales": human_scales(&next)}))
         }
         "scope_control" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("run");
+            if app.cfg_pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                let want = app.settings_now();
+                let _ = app.dev.as_ref().unwrap().apply_settings(want).await;
+            }
             let (res, new_state) = match action {
                 "run" => (app.dev.as_ref().unwrap().run().await, "running"),
                 "stop" => (app.dev.as_ref().unwrap().stop().await, "stopped"),

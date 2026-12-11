@@ -57,7 +57,20 @@ async function apiPost(path, body){
     if(j.ok===false && j.error) console.warn(path, j.error);
   }catch(e){ console.warn(path, e); }
 }
-function patchCfg(p){ apiPost("/api/config", p); }
+let cfgPend=null, cfgTimer=0, cfgBusy=false;
+function patchCfg(p){                                  // коалесинг: события
+  cfgPend = Object.assign(cfgPend||{}, p);             // сливаются, в сеть
+  if(cfgBusy || cfgTimer) return;                      // уходит одно финальное
+  cfgTimer = setTimeout(()=>{ cfgTimer=0; flushCfg(); }, 100);
+}
+async function flushCfg(){
+  if(!cfgPend) return;
+  cfgBusy = true;
+  const p = cfgPend; cfgPend = null;
+  await apiPost("/api/config", p);
+  cfgBusy = false;
+  if(cfgPend) cfgTimer = setTimeout(()=>{ cfgTimer=0; flushCfg(); }, 60);
+}
 
 async function pollStatus(){
   try{

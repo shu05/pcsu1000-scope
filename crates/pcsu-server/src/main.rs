@@ -173,6 +173,33 @@ async fn serve(
     shared.host = plan.host.clone();
 
     let app = Arc::new(shared);
+    // Единственный в мире применитель настроек: ждёт, пока поток событий от
+    // ползунков/кнопок утихнет (или пройдёт 600 мс), и пишет в прибор ОДНУ
+    // финальную конфигурацию. Иначе drag за 1 секунду = 30 циклов OFF→ON,
+    // очередь на device-локе и «зависание» с петлёй реабилитации.
+    {
+        let applier = Arc::clone(&app);
+        tokio::spawn(async move {
+            use std::sync::atomic::Ordering;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                if !applier.cfg_pending.swap(false, Ordering::AcqRel) {
+                    continue;
+                }
+                let t0 = std::time::Instant::now();
+                while applier.cfg_pending.swap(false, Ordering::AcqRel)
+                    && t0.elapsed() < std::time::Duration::from_millis(600)
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+                }
+                let Some(dev) = applier.dev.clone() else { continue };
+                let want = applier.settings_now();
+                if let Err(e) = dev.apply_settings(want).await {
+                    eprintln!("pcsu: применение настроек не прошло: {}", e.reason());
+                }
+            }
+        });
+    }
     let router = assets::router(app.clone());
 
     // непрерывный читатель кадров: без пауз, без привязки к HTTP

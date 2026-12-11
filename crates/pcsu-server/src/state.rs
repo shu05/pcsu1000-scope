@@ -74,6 +74,9 @@ pub struct Shared {
     pub bus: broadcast::Sender<Arc<Frame>>,
     /// Будит читателя кадров при run/single.
     pub wake: Notify,
+    /// Есть некие новые настройки, Waiting применения к прибору (коалесинг:
+    /// поток событий от ползунков превращается в одну запись в паузе).
+    pub cfg_pending: std::sync::atomic::AtomicBool,
     pub stats: Mutex<StreamStats>,
     /// Экранное состояние (режим/зум/курсоры/SA) — общее для страницы и MCP.
     pub ui: Mutex<crate::ui::UiState>,
@@ -93,6 +96,7 @@ impl Shared {
             last_frame: Mutex::new(None),
             bus,
             wake: Notify::new(),
+            cfg_pending: std::sync::atomic::AtomicBool::new(false),
             stats: Mutex::new(StreamStats::default()),
             ui: Mutex::new(crate::ui::UiState::new()),
             host: "0.0.0.0".into(),

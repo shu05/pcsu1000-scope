@@ -97,35 +97,27 @@ pub async fn config(
     if app.is_offline() {
         return offline_reply();
     }
+    // Не пишем в USB на каждое событие ползунка: полное применение — это
+    // OFF→группа→ON ~100 мс на едином device-локе, а drag даёт десятки
+    // событий в секунду. Здесь только слияние в желаемое состояние;
+    // единственная фоновая задача применит его один раз, когда поток утихнет.
     let cur = app.settings_now();
     let mut next = merge(&cur, &patch);
     next.validate();
-    let dev = app.dev.clone().unwrap();
-    match dev.apply_settings(next).await {
-        Ok(applied) => {
-            *app.settings.lock().unwrap() = applied.clone();
-            (
-                StatusCode::OK,
-                Json(serde_json::to_value(ConfigResponse {
-                    ok: true,
-                    error: None,
-                    settings: Some(applied),
-                })
-                .unwrap()),
-            )
-        }
-        Err(e) => (
-            StatusCode::OK,
-            Json(
-                serde_json::to_value(ConfigResponse {
-                    ok: false,
-                    error: Some(e.reason()),
-                    settings: None,
-                })
-                .unwrap(),
-            ),
+    *app.settings.lock().unwrap() = next.clone();
+    app.cfg_pending
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    (
+        StatusCode::OK,
+        Json(
+            serde_json::to_value(ConfigResponse {
+                ok: true,
+                error: None,
+                settings: Some(next),
+            })
+            .unwrap(),
         ),
-    }
+    )
 }
 
 fn offline_reply() -> (StatusCode, Json<serde_json::Value>) {
@@ -179,6 +171,12 @@ where
         return offline_reply();
     }
     let dev = app.dev.clone().unwrap();
+    // если на кнопочной паузе остались неприменённые настройки — догоняем
+    // СЕЙЧАС, чтобы run/single стартовали с актуальной развёрткой
+    if app.cfg_pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        let want = app.settings_now();
+        let _ = dev.apply_settings(want).await;
+    }
     match f(dev).await {
         Ok(()) => {
             *app.state.lock().unwrap() = new_state;
