@@ -1,7 +1,7 @@
 //! Реальный USB-бэкенд через FTDI D2XX (feature `usb`, crate `libftd2xx`).
 //!
-//! ФИНАЛЬНАЯ модель протокола (эталонная эталонная трасса холодного запуска
-//! эталонная трасса + поведение приложения Velleman,
+//! ФИНАЛЬНАЯ модель протокола (эталонная трасса холодного запуска
+//! + разбор поведения приложения Velleman,
 //! 11.12.2026): PROM-конфигурация FPGA — только «загрузчик» (бесконечный
 //! поток-заполнитель `31 60`+ff, на управляющие слова не реагирует);
 //! настоящая осциллографная машина = образ st_m.bit, загруженный в SRAM.
@@ -33,7 +33,7 @@
 //! Путь прошивки: по умолчанию образ генерится из встроенного st_m.bit
 //! (формула вскрыта побайтово, [`protocol::gen_cw_image`]); env
 //! `PCSU_FIRMWARE_CW` переопределяет путь готовым .cw из дампа RAM
-//! (например st_m_golden.cw).
+//! (например st_m_golden.cw из эталонного дампа).
 
 use std::time::{Duration, Instant};
 
@@ -212,6 +212,17 @@ pub struct PcsuUsb {
     /// (11.12 вечер: болото из одиночных кадров сбрасывало эскалацию, и
     /// лестница вечно крутилась на мягком лечении)
     failed_reopens: u8,
+    /// моменты последних перeоткрытий канала: после ночи прибор может
+    /// деградировать — оживает на 5-10 с после soft_reopen, густой поток
+    /// обнуляет failed_reopens, и лестница вечно крутится на мягком лечении
+    /// (замер 12.12 утра: 8 перeоткрытий за 3 минуты). Три перeоткрытия
+    /// внутри двух минут = жёсткая реабилитация с перезагрузкой образа.
+    reopen_times: Vec<Instant>,
+    /// подряд окон, сдвинутых на служебные пары `31 60`: прибор отвечает
+    /// только заполнителем и дренаж не помогает — это залипание, его надо
+    /// вести по той же лестнице, а не крутить «дренаж→переввооружение»
+    /// бесконечно (замер 12.12: ровно такой вечный цикл стоял на libusb)
+    desync_streak: u8,
     /// момент последнего принятого кадра — «густой» поток обнуляет счётчик
     last_frame_at: Instant,
     /// когда последний раз стробили apply в межкадровом окне — слишком
@@ -348,6 +359,8 @@ impl PcsuUsb {
             last_strobe: Instant::now(),
             last_apply: Instant::now(),
             failed_reopens: 0,
+            reopen_times: Vec::new(),
+            desync_streak: 0,
             last_frame_at: Instant::now(), // probe-ON только что стробнул
             fresh_load: !alive,
             slow_frames: 0,
@@ -363,12 +376,26 @@ impl PcsuUsb {
         log("реабилитация #1: закрытие и повторное открытие прибора".to_string());
         let keep = self.settings.clone();
         let keep_state = self.state;
+        // open() обнуляет поля — а счётчики лестницы обязаны пережить
+        // перeоткрытие, иначе эскалация никогда не доходит до жёсткой
+        // ступени (замер 12.12: soft_reopen стирал failed_reopens и
+        // reopen_times, окно серий всегда оставалось равно 1)
+        let keep_fr = self.failed_reopens;
+        let keep_rt = std::mem::take(&mut self.reopen_times);
+        let keep_ds = self.desync_streak;
+        let keep_sf = self.slow_frames.max(2); // после перeоткрытия кадр
+                                               // идёт медленно — встречаем
+                                               // его терпеливо (8-с окно)
         drop(self.ft.take()); // единственный FT_Close: Drop старого Ftdi;
                               // повторный close по переиспользованному номеру
                               // хэндла убил бы свежий контекст (проверено live)
         std::thread::sleep(Duration::from_millis(500));
         *self = Self::open()?;
         self.state = keep_state;
+        self.failed_reopens = keep_fr;
+        self.reopen_times = keep_rt;
+        self.desync_streak = keep_ds;
+        self.slow_frames = keep_sf;
         if self.fresh_load {
             self.apply_settings(&keep)?;
                 } else {
@@ -411,6 +438,10 @@ impl PcsuUsb {
         }
         *self = opened.ok_or(Error::DeviceNotFound)?;
         self.state = keep_state;         // сервер считает, что Run продолжается
+        self.failed_reopens = 0;
+        self.reopen_times.clear();
+        self.desync_streak = 0;
+        self.slow_frames = 2;
         self.apply_settings(&keep)?; // вернуть пользовательские настройки
         Ok(())
     }
@@ -479,7 +510,7 @@ impl PcsuUsb {
         Ok(false)
     }
 
-    /// Ритуал загрузки (как в приложении Velleman): `SetBitMode(0x07,on)` → одиночные `FF FF FD F7`,
+    /// Ритуал инициализации вендора: `SetBitMode(0x07,on)` → одиночные `FF FF FD F7`,
     /// между ними `GetBitMode` (DONE = бит3). Чтения ИНФОРМАЦИОННЫЕ: на Linux
     /// клоне GBM врёт, и в новой модели DONE вообще не критерий — грузим
     /// ВСЕГДА. По возврату бит-бэнг включён (в нём же идёт загрузка).
@@ -518,7 +549,7 @@ impl PcsuUsb {
         }
     }
 
-    /// Загрузка CONVERTED-образа в SRAM (цикл загрузки из приложения Velleman): encode LSB-first
+    /// Загрузка CONVERTED-образа в SRAM (эталонный цикл): encode LSB-first
     /// чанками по [`LOAD_CHUNK_BUS`] шинных байт, между чанками НЕ спать;
     /// после последнего чанка выдержать `total/1000 + 50 мс` прежде чем гасить
     /// бит-бэнг (иначе хвост потока зарежется сменой режима), затем
@@ -597,7 +628,14 @@ impl PcsuUsb {
 
     /// Выдержка перед OFF-записью: сразу за стробом ON/A878 FPGA её не переносит.
     fn settle_after_strobe(&self) {
-        const GAP: Duration = Duration::from_millis(20);
+        // Выдержка OFF после последнего ON-строба. Самописец 11.12: OFF через
+        // ~25 мс после ON (прибор ещё оцифровывает кадр ~10 мс и выкладывает
+        // его) вешает ПЛИС с QS=0. 20 мс держали «на авось» — на деградировав-
+        // шем за ночи приборе stop→apply почти всегда попадал ровно в окно
+        // оцифровки и залипал (замер 12.12: шквал перeоткрытий на каждом
+        // переключении). 150 мс = кадр заведомо дописан и выдан, прибор в
+        // простое; цена — десятые доли секунды на смену настройки.
+        const GAP: Duration = Duration::from_millis(150);
         let e = self.last_strobe.elapsed();
         if e < GAP {
             std::thread::sleep(GAP - e);
@@ -779,11 +817,12 @@ impl PcsuUsb {
         // в авто-режиме кадр идёт ~70 мс и «медленный кадр» это уже аномалия:
         // без этого ограничения окно дорастает до 16 с и глотает детект
         // залипания (замер 11.12: 22 с тишины при лестнице +0)
-        let backoff = if self.settings.trgon {
-            base.saturating_mul(1u32 << self.slow_frames.min(3))
-        } else {
-            base
-        };
+        // С 12.12 терпение растёт и в авто-режиме: деградировавший за ночь
+        // прибор отвечает первым кадром не за 70 мс, а за секунды; торопливый
+        // rearm обрывает уже летящий кадр (OFF посреди оцифровки) и гоняет
+        // лестницу по кругу — самоутрата. slow_frames гаснет первым же
+        // быстрым кадром, вчерашнюю резвость он не отнимает.
+        let backoff = base.saturating_mul(1u32 << self.slow_frames.min(3));
         let mut poll_timeout = backoff.min(cap).min(timeout.max(base));
         let mut buf = vec![0u8; CAPTURE_PACKET];
         loop {
@@ -837,13 +876,22 @@ impl PcsuUsb {
                             // состоянии открытого хэндла/pipe на стороне хоста,
                             // а не в настройке FPGA: тем же словом, но с нового
                             // хэндла, прибор отвечает мгновенно.
-                            if self.failed_reopens >= 2 {
+                            let now = Instant::now();
+                            self.reopen_times.retain(|t| {
+                                now.duration_since(*t) < Duration::from_secs(120)
+                            });
+                            self.reopen_times.push(now);
+                            if self.failed_reopens >= 2 || self.reopen_times.len() >= 3 {
                                 // болото: перeоткрытия возвращают по одному
                                 // кадру, поток не идёт густо — дальше только
-                                // холодная загрузка с RECONFIG
-                                log("перeоткрытия не вернули поток — жёсткая реабилитация");
+                                // холодная загрузка с RECONFIG. С 12.12 сюда же
+                                // ведёт и серия из трёх перeоткрытий за две
+                                // минуты: после них густой поток временно чист,
+                                // но деградировавший прибор глохнет снова.
+                                log("серия перeоткрытий канала — жёсткая реабилитация (перезагрузка образа)");
                                 self.hard_recover()?;
                                 self.failed_reopens = 0;
+                                self.reopen_times.clear();
                             } else {
                                 self.failed_reopens += 1;
                                 log("перевооружение не помогло — перeоткрываю канал");
@@ -906,6 +954,7 @@ impl PcsuUsb {
                         self.failed_reopens = 0;
                     }
                     self.last_frame_at = Instant::now();
+                    self.desync_streak = 0;
                     // порядок вендора из runloop-трассы: R(кадр) → W(OFF) → R(1 ID) → W(ON)
                     self.write_frame(&cw_off)?;
                     let mut id = [0u8; 1];
@@ -967,6 +1016,29 @@ impl PcsuUsb {
                         log(&format!(
                             "окно сдвинуто (31 60 в начале пакета), начало {head}— полный дренаж и переввооружение"
                         ));
+                    }
+                    self.desync_streak = self.desync_streak.saturating_add(1);
+                    if self.desync_streak >= 4 {
+                        // дренаж не лечит: прибор отвечает лишь заполнителем.
+                        // Та же лестница, что и при тишине QS=0: перeоткрытие
+                        // канала, а при серии — жёсткая реабилитация.
+                        self.desync_streak = 0;
+                        let now = Instant::now();
+                        self.reopen_times.retain(|t| {
+                            now.duration_since(*t) < Duration::from_secs(120)
+                        });
+                        self.reopen_times.push(now);
+                        if self.failed_reopens >= 2 || self.reopen_times.len() >= 3 {
+                            log("серия сдвигов окна — жёсткая реабилитация (перезагрузка образа)");
+                            self.hard_recover()?;
+                        } else {
+                            self.failed_reopens += 1;
+                            log("дренаж не помог — перeоткрываю канал");
+                            self.soft_reopen()?;
+                        }
+                        let [o, n] = protocol::encode_rearm(&self.spec, &self.settings)?;
+                        cw_off = o;
+                        cw_on = n;
                     }
                     Self::drain_rx(self.ft()?)?;
                     self.armed = false;
@@ -1102,12 +1174,39 @@ impl Device for PcsuUsb {
         if self.state == RunState::Stopped {
             return Err(Error::State("захват не запущен (Stop)".into()));
         }
-        let (ch1, ch2) = self.capture_once(timeout)?;
+        let (mut ch1, mut ch2) = match self.capture_once(timeout) {
+            Ok(v) => v,
+            Err(e) => {
+                // Жёсткая USB-ошибка (прибор снят с шины, чип залип на
+                // записи/чтении) — хэндл мёртв, лестница внутри capture_once
+                // ему не поможет: она работает с живым хэндлом. Закрываем
+                // канал; следующая итерация capture_once откроет прибор с
+                // нуля — probe увидит PROM-заполнитель и сам загрузит образ
+                // (замер 12.12: без этого поток молчал минуты, лишь
+                // молча ретрая мёртвый хэндл).
+                if matches!(e, Error::Usb(_) | Error::DeviceNotFound) && self.ft.is_some() {
+                    log(format!("жёсткая USB-ошибка ({e}) — закрываю канал, жду перетыка"));
+                    drop(self.ft.take());
+                }
+                if matches!(e, Error::DeviceNotFound) && self.ft.is_none() {
+                    // прибора ещё нет на шине — не крутить open() 20 раз в
+                    // секунду, стучаться раз в секунду
+                    std::thread::sleep(Duration::from_millis(900));
+                }
+                return Err(e);
+            }
+        };
         let meta = self.meta();
         if self.state == RunState::Single {
             self.state = RunState::Stopped;
             self.disarm()?;
         }
+        // бинарный контракт WS/UI — всегда по SAMPLES_PER_CHANNEL на канал:
+        // хвост дополняем повтором последнего отсчёта, а настоящих отсчётов
+        // ровно samples_real (окно короче после вырезки пауз `31 60`)
+        let real = usize::min(ch1.len(), ch2.len());
+        pad_tail(&mut ch1, SAMPLES_PER_CHANNEL);
+        pad_tail(&mut ch2, SAMPLES_PER_CHANNEL);
         Ok(Frame {
             seq: 0, // нумерует сервер
             sample_rate_hz: meta.sample_rate_hz,
@@ -1116,7 +1215,16 @@ impl Device for PcsuUsb {
             trigger_index: TRIGGER_SAMPLE_INDEX,
             ch1,
             ch2,
+            samples_real: real,
         })
+    }
+}
+
+/// Дополнить массив повтором последнего значения до n (хвост-заполнитель).
+fn pad_tail(v: &mut Vec<u8>, n: usize) {
+    let last = v.last().copied().unwrap_or(0);
+    while v.len() < n {
+        v.push(last);
     }
 }
 

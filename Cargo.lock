@@ -646,7 +646,7 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "pcsu-core"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "libc",
  "libftd2xx",
@@ -660,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "pcsu-server"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "axum",

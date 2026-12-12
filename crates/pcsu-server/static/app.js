@@ -387,7 +387,11 @@ function drawTrace(chIdx){
     let lo=255, hi=0, any=false;
     const stop = Math.min(NPTS-1, Math.floor(nx));
     while(i<=stop){ const c=counts[i]; if(c<lo)lo=c; if(c>hi)hi=c; i++; any=true; }
-    if(!any){ // недобор (развёртка быстрее отсчётов): берём ближайший
+    if(!any){
+      // недобор в пределах записи (развёртка быстрее отсчётов) — берём
+      // ближайший; а если nx вообще вне записи 0..4095 (на медленной
+      // развёртке экран шире кадра), рисуем пустоту, а не выдуманный уровень
+      if(nx < nStart-1 || nx > nEnd+1) continue;
       const c=counts[Math.max(0,Math.min(NPTS-1,Math.round(nx)))]; lo=hi=c; }
     const yLo = Math.max(-4, Math.min(H+4, countsToY(hi, chIdx)));  // hi counts = выше на экране
     const yHi = Math.max(-4, Math.min(H+4, countsToY(lo, chIdx)));

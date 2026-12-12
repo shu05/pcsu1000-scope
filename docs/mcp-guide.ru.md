@@ -27,7 +27,7 @@ MCP-эндпоинт **`http://<ip>:<port>/mcp`** (Streamable HTTP, JSON-RPC 2.0
 | `scope_info` | VID/PID, серийник, backend, версия ПО | — |
 | `scope_configure` | частичный патч настроек прибора | `time`, `vdiv1/2`, `coup1/2`, `ypos1/2`, `trgon`, `trgsrc`, `trgedge`, `trglevel` |
 | `scope_control` | запуск/останов захвата | `action`: `run` \| `stop` \| `single` |
-| `scope_capture` | кадр + измерения (Vmax/Vmin/Vpp/Vmean/Vrms, частота, период, скважность, фронты 10–90) | `ch`: `ch1/ch2/both`; `samples` 0–4096 — массив точек в вольтах; `single`: true — принудительный захват |
+| `scope_capture` | кадр + измерения (Vmax/Vmin/Vpp/Vmean/Vrms, частота, период, скважность, фронты 10–90) | `ch`: `ch1/ch2/both`; `samples` 0–4096 — прореженный массив точек в вольтах; `full`: true — полный массив всех 4096 отсчётов подряд (`unit`: `volts`/`counts`, в ответе `t0_s`/`dt_s` для произвольной обработки); `single`: true — принудительный захват. Честная длина записи — в `samples_real` |
 | `scope_spectrum` | БПФ 4096: пол, пики дБ мкВ, верхние тона, спектр 96 точек | `ch`, `peaks` 1–20, `window`: `rect/hann/hamming/blackman` (по умолчанию — как на странице) |
 | `scope_ui` | экранное состояние — общее для страницы и агента: режим SCOPE/SA/SPECTRO, зум `hz`/`vz` ×1..1000, панорама `vpan`, сдвиг по времени `shift_n` (отсчёты), позиции `posv` (вольты), `phosphor`, курсоры `cursors_on` и их позиции `cur` (X — номер отсчёта, 1024 = точка триггера; Y — counts), панель SA (`win`, `div_idx`, `log_x`, `unit`, `peak`, `avg_pct`, `ref`, `auto_ref`) и команды `cmd`: `auto`/`fit`/`reset_cursors`. Пустые аргументы — прочитать текущий экран | все поля опциональны |
 | `scope_wait` | ждать новый кадр (срабатывание триггера) до таймаута | `timeout_ms` 100–30000 |

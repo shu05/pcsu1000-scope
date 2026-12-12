@@ -121,9 +121,11 @@ fn tools_spec() -> Vec<Value> {
             "trgon":{"type":"boolean"},"trgsrc":{"type":"integer"},
             "trgedge":{"type":"integer"},"trglevel":{"type":"integer"}}))}),
         json!({"name":"scope_control","description":"Управление захватом: run | stop | single.","inputSchema":obj(json!({"action":{"type":"string","enum":["run","stop","single"]}}))}),
-        json!({"name":"scope_capture","description":"Кадры + измерения (Vmax/Vmin/Vpp/Vmean/Vrms, частота, период, скважность, фронты). samples>0 возвращает массив точек (вольта) для графика/анализа.","inputSchema":obj(json!({
+        json!({"name":"scope_capture","description":"Кадры + измерения (Vmax/Vmin/Vpp/Vmean/Vrms, частота, период, скважность, фронты). samples>0 — прореженный массив точек (вольты) для графика; full=true — полный массив всех 4096 отсчётов подряд с dt_s/t0_s для произвольной обработки (unit=counts — сырые отсчёты АЦП).","inputSchema":obj(json!({
             "ch":{"type":"string","enum":["ch1","ch2","both"],"default":"both"},
             "samples":{"type":"integer","minimum":0,"maximum":4096,"default":0},
+            "full":{"type":"boolean","default":false,"description":"массив всех настоящих отсчётов подряд (без хвоста-заполнителя); t0_s=0 у первой точки, момент триггера в trigger_at_s"},
+            "unit":{"type":"string","enum":["volts","counts"],"default":"volts","description":"единицы полного массива"},
             "single":{"type":"boolean","default":false,"description":"принудительно один захват вместо последнего кадра потока"}}))}),
         json!({"name":"scope_spectrum","description":"БПФ 4096 текущего кадра: пики в дБ мкВ, верхние тона, даунсэмплированный спектр. Окно: rect|hamming|blackman, по умолчанию — как на странице (обычно hann).","inputSchema":obj(json!({
             "ch":{"type":"string","enum":["ch1","ch2"],"default":"ch1"},
@@ -224,6 +226,10 @@ async fn call_tool(app: &App, name: &str, args: &Value) -> Result<Value, String>
                     .ok_or("кадров нет — включите run или single")?
             };
             let n_samples = args.get("samples").and_then(Value::as_u64).unwrap_or(0).min(4096) as usize;
+            // full=true — полный кадр без прореживания: массив всех 4096 отсчётов
+            // подряд (для произвольной обработки), unit — вольты или сырые counts.
+            let full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
+            let counts_unit = args.get("unit").and_then(Value::as_str) == Some("counts");
             let ch = args.get("ch").and_then(Value::as_str).unwrap_or("both");
             let mut out = frame_meta_json(&frame);
             let chans: Vec<(&str, &Vec<u8>)> = match ch {
@@ -235,12 +241,31 @@ async fn call_tool(app: &App, name: &str, args: &Value) -> Result<Value, String>
             let mut samples = serde_json::Map::new();
             for (nm, d) in chans {
                 measures.insert(nm.into(), measure(d, &frame));
-                if n_samples > 0 {
+                if full {
+                    // только настоящие отсчёты: хвост-заполнитель до 4096
+                    // (повтор последнего значения) в массив данных не отдаём
+                    let real = usize::min(frame.samples_real, d.len());
+                    let arr: Vec<Value> = if counts_unit {
+                        d[..real].iter().map(|c| json!(*c)).collect()
+                    } else {
+                        d[..real].iter().map(|c| json!(volt(*c, &frame))).collect()
+                    };
+                    samples.insert(nm.into(), Value::Array(arr));
+                } else if n_samples > 0 {
                     samples.insert(nm.into(), json!(decimated(d, &frame, n_samples)));
                 }
             }
             out["measures"] = Value::Object(measures);
-            if n_samples > 0 {
+            if full {
+                // шкала времени начинается с нуля у первой точки массива;
+                // момент триггера — отдельное положительное число
+                out["units"] = json!(if counts_unit { "counts" } else { "V" });
+                out["t0_s"] = json!(0.0);
+                out["dt_s"] = json!(1.0 / frame.sample_rate_hz);
+                out["trigger_at_s"] = json!(frame.trigger_index as f64 / frame.sample_rate_hz);
+                out["samples_real"] = json!(frame.samples_real);
+                out["samples"] = Value::Object(samples);
+            } else if n_samples > 0 {
                 out["t0_s"] = json!(-(frame.trigger_index as f64) / frame.sample_rate_hz);
                 out["dt_s"] = json!(1.0 / frame.sample_rate_hz * (frame.ch1.len() as f64 / n_samples.max(1) as f64));
                 out["samples"] = Value::Object(samples);

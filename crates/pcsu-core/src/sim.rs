@@ -186,6 +186,7 @@ impl SimDevice {
             trigger_index: TRIGGER_SAMPLE_INDEX,
             ch1: ch1.clone(),
             ch2: ch2.clone(),
+            samples_real: SAMPLES_PER_CHANNEL,
         });
         self.seq += 1;
         frame

@@ -1,7 +1,7 @@
 //! Кадр прибора и его парсер.
 //!
 //! Контракт кадра взят из буфера `ReadCh1/ReadCh2` DLL DSOLink
-//! (`спецификация Velleman PCSU1000_DLL_SPEC.md` §4):
+//! (справочная документация вендора, раздел 4):
 //! - `[0]` sample rate в Гц, `[1]` full scale в мВ, `[2]` GND level в отсчётах
 //!   АЦП (может выходить за 0..255 при смещении Y-position),
 //!   `[3..4098]` 4096 отсчётов АЦП 0..255; точка триггера PCSU1000 — `[1027]`,
@@ -46,6 +46,11 @@ pub struct Frame {
     pub ch1: Vec<u8>,
     /// Отсчёты АЦП канала CH2.
     pub ch2: Vec<u8>,
+    /// Сколько отсчётов в начале массивов настоящие. Кадр всегда дополнен до
+    /// [`SAMPLES_PER_CHANNEL`] повтором последнего значения — хвост-заполнитель
+    /// нужен постоянному бинарному контракту WS/UI, а потребителю данных
+    /// (MCP, JSON) честная длина нужна без фантома: этот поле её и даёт.
+    pub samples_real: usize,
 }
 
 impl Frame {
@@ -134,6 +139,7 @@ impl FrameParser {
                 trigger_index: TRIGGER_SAMPLE_INDEX,
                 ch1: std::mem::take(&mut self.ch1),
                 ch2: std::mem::take(&mut self.ch2),
+                samples_real: SAMPLES_PER_CHANNEL,
             })
         } else {
             None
@@ -141,7 +147,7 @@ impl FrameParser {
     }
 }
 
-// TODO(protocol-re): уточнить по эталонному поведению — реальная wire-раскладка канала
+// TODO(protocol): уточнить фактическую wire-раскладку канала
 // (CH1→CH2 блоками или чередование) и где в потоке лежат байты заголовка
 // fs/full-scale/ground. Сейчас блоки CH1-then-CH2, заголовок из контекста.
 
@@ -185,6 +191,7 @@ mod tests {
             trigger_index: TRIGGER_SAMPLE_INDEX,
             ch1: vec![128, 255, 0],
             ch2: vec![],
+            samples_real: 3,
         };
         let v = f.volts(&f.ch1);
         assert!((v[0] - 0.0).abs() < 1e-12); // ground -> 0 В
@@ -202,6 +209,7 @@ mod tests {
             trigger_index: TRIGGER_SAMPLE_INDEX,
             ch1: vec![],
             ch2: vec![],
+            samples_real: 0,
         };
         f.trigger_index = 1024;
         assert!((f.time_s(1024) - 0.0).abs() < 1e-15);

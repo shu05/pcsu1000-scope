@@ -261,6 +261,7 @@ pub async fn frame(
                     trigger_index: pcsu_core::TRIGGER_SAMPLE_INDEX,
                     ch1: vec![],
                     ch2: vec![],
+                    samples_real: 0,
                 }),
             },
         }

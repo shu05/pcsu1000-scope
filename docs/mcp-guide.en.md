@@ -28,7 +28,7 @@ as `mcp__pcsu__scope_*`.
 | `scope_info` | VID/PID, serial, backend, software version | — |
 | `scope_configure` | partial patch of device settings | `time`, `vdiv1/2`, `coup1/2`, `ypos1/2`, `trgon`, `trgsrc`, `trgedge`, `trglevel` |
 | `scope_control` | start/stop acquisition | `action`: `run` \| `stop` \| `single` |
-| `scope_capture` | frame + measurements (Vmax/Vmin/Vpp/Vmean/Vrms, frequency, period, duty, 10–90 edges) | `ch`: `ch1/ch2/both`; `samples` 0–4096 — array of points in volts; `single`: true — force a capture |
+| `scope_capture` | frame + measurements (Vmax/Vmin/Vpp/Vmean/Vrms, frequency, period, duty, 10–90 edges) | `ch`: `ch1/ch2/both`; `samples` 0–4096 — decimated point array in volts; `full`: true — full array of all 4096 consecutive samples (`unit`: `volts`/`counts`, response carries `t0_s`/`dt_s` for arbitrary processing); `single`: true — force a capture. The honest record length is in `samples_real` |
 | `scope_spectrum` | 4096-point FFT: floor, peaks in dBµV, top tones, 96-point spectrum | `ch`, `peaks` 1–20, `window`: `rect/hann/hamming/blackman` (defaults to the page setting) |
 | `scope_ui` | the shared screen state of page and agent: mode SCOPE/SA/SPECTRO, zoom `hz`/`vz` ×1..1000, pan `vpan`, time shift `shift_n` (samples), channel positions `posv` (volts), `phosphor`, cursors `cursors_on` + positions `cur` (X = sample index, 1024 = trigger; Y = counts), SA panel (`win`, `div_idx`, `log_x`, `unit`, `peak`, `avg_pct`, `ref`, `auto_ref`) and one-shot `cmd`: `auto`/`fit`/`reset_cursors`. Empty arguments read the current screen | all fields optional |
 | `scope_wait` | wait for the next frame (trigger) up to a timeout | `timeout_ms` 100–30000 |
