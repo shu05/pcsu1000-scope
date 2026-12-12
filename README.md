@@ -105,6 +105,7 @@ pcsu serve --sim
 - `GET /ws` — binary frame stream (magic `P`, seq, fs, full scale, ground, two byte planes)
 - `GET /api/diag` — USB channel health: endpoint status and a probe write, for field debugging
 - `POST /api/wrench?mode=halt|modem|sio|reclaim` — manually kick a stalled digitizer without restarting the server
+- `POST /api/recover` — full device reset + firmware reload (unplug-and-replug over HTTP), then resume acquisition
 
 ## MCP for agents
 

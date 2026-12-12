@@ -60,6 +60,12 @@ pub trait Device: Send {
     fn stop(&mut self) -> Result<()>;
     /// Одиночный захват.
     fn single(&mut self) -> Result<()>;
+    /// Жёсткая реабилитация без выдёргивания кабеля: полный USB-сброс с
+    /// перезагрузкой образа (лечит «кадр идёт, но канал прибит к 0 или 255»),
+    /// затем штатный пуск. Реализует только живой прибор.
+    fn recover(&mut self) -> Result<()> {
+        Err(crate::Error::Feature("жёсткая реабилитация не реализована на этом канале".into()))
+    }
     /// Дождаться следующего кадра (не дольше `timeout`).
     fn read_frame(&mut self, timeout: Duration) -> Result<Frame>;
 }

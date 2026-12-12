@@ -52,6 +52,7 @@ pub fn router(app: App) -> Router {
         .route("/api/run", post(api::run))
         .route("/api/stop", post(api::stop))
         .route("/api/single", post(api::single))
+        .route("/api/recover", post(api::recover))
         .route("/api/diag", get(api::diag))
         .route("/api/wrench", post(api::wrench))
         .route("/api/frame", get(api::frame))

@@ -508,8 +508,6 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 [[package]]
 name = "libftd2xx"
 version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e09fe202b49276fc72160c27c8af5ff34e6ee3db78625bbfe3bd9c2b2e595af6"
 dependencies = [
  "ftdi-mpsse",
  "libftd2xx-ffi",
@@ -521,8 +519,6 @@ dependencies = [
 [[package]]
 name = "libftd2xx-ffi"
 version = "0.8.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ebd82d23ae0cbbf0fb65ad0310b474e45ddfdece8aa03a34130c59c04333c701"
 dependencies = [
  "cfg-if",
 ]
@@ -646,7 +642,7 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "pcsu-core"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "libc",
  "libftd2xx",
@@ -660,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "pcsu-server"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "axum",

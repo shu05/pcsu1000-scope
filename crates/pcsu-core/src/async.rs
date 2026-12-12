@@ -109,6 +109,10 @@ impl AsyncDevice {
         self.block(|d| d.single()).await
     }
 
+    pub async fn recover(&self) -> Result<()> {
+        self.block(|d| d.recover()).await
+    }
+
     pub async fn read_frame(&self, timeout: Duration) -> Result<Frame> {
         self.block(move |d| d.read_frame(timeout)).await
     }

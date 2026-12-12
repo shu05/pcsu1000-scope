@@ -34,6 +34,8 @@
       <button id="btn-rec" class="tiny" title="Запись экрана в webm + файл масштабов scales.json">Rec</button>
       <label>Window shift <input type="range" id="rng-shift" min="-3072" max="3072" value="0" step="1"><span class="mono readout" id="ro-shift"></span></label>
       <input type="text" id="in-shift" class="numin" placeholder="1.5ms · 2div" title="Можно ввести руками: 1.5ms, 200µs, 2div (деления текущей шкалы)">
+      <label class="vshift-ui">Vert shift <input type="range" id="rng-vshift" min="-5000" max="5000" value="0" step="10"><span class="mono readout" id="ro-vshift"></span></label>
+      <input type="text" id="in-vshift" class="numin" placeholder="0V · div" title="Вертикальный сдвиг всего окна в единицах шкалы активного канала. Ввод: 120mV, 0.5V, 3div">
       <span id="cursor-readout" class="mono"></span>
     </div>
     <canvas id="scope" width="960" height="480"></canvas>

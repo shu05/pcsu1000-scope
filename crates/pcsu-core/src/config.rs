@@ -1,5 +1,5 @@
 //! Настройки прибора в точной нумерации индексов DLL-API `PCSU1000D.DLL`
-//! (источник: справочная документация вендора, таблицы сошлись
+//! (источник: `/home/dsh/scope/velleman/PCSU1000_DLL_SPEC.md`, таблицы сошлись
 //! по трём независимым источникам: PDF DLL, VB-демо `Index`, Delphi-демо `Tag`).
 
 use serde::{Deserialize, Serialize};

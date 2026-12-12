@@ -227,6 +227,11 @@ impl Device for SimDevice {
         Ok(())
     }
 
+    fn recover(&mut self) -> Result<()> {
+        self.state = RunState::Running;
+        Ok(())
+    }
+
     fn run(&mut self) -> Result<()> {
         let _ = protocol::encode_run(&self.spec, &self.settings);
         self.state = RunState::Running;

@@ -105,6 +105,47 @@ pub async fn config(
     let mut next = merge(&cur, &patch);
     next.validate();
     next.clamp_realtime();
+    // POS-регистры инертны: и для CH1, и для CH2 нули данных от них не
+    // зависят (замер 12.12: ypos2 ±60..±100 — медиана сырых отсчётов не
+    // сдвинулась ни на LSB). Позиция у нас экранный posV, поэтому патч,
+    // меняющий ТОЛЬКО ypos, в прибор не идёт вовсе — перетаскивание трасс
+    // перестаёт порождать USB-записи и залипания на ph. Значение всё равно
+    // запоминается и уедет с следующей реальной командой группой регистров.
+    {
+        let mut cmp = next.clone();
+        cmp.ypos1 = cur.ypos1;
+        cmp.ypos2 = cur.ypos2;
+        if cmp == cur {
+            *app.settings.lock().unwrap() = next.clone();
+            return (
+                StatusCode::OK,
+                Json(
+                    serde_json::to_value(ConfigResponse {
+                        ok: true,
+                        error: None,
+                        settings: Some(next),
+                    })
+                    .unwrap(),
+                ),
+            );
+        }
+    }
+    // identical-патч: на ph каждое реальное apply — лотерея «залипнет/нет»
+    // (~1 из 4), а клики без изменения (тот же V/div, возврат ползунка)
+    // приходят пачками. Такого в прибор не отправляем вообще.
+    if next == cur {
+        return (
+            StatusCode::OK,
+            Json(
+                serde_json::to_value(ConfigResponse {
+                    ok: true,
+                    error: None,
+                    settings: Some(cur),
+                })
+                .unwrap(),
+            ),
+        );
+    }
     *app.settings.lock().unwrap() = next.clone();
     app.cfg_pending
         .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -134,6 +175,10 @@ type Reply = (StatusCode, Json<serde_json::Value>);
 
 pub async fn run(State(app): State<App>) -> Reply {
     exec_cmd(&app, |d| async move { d.run().await }, pcsu_core::device::RunState::Running).await
+}
+
+pub async fn recover(State(app): State<App>) -> Reply {
+    exec_cmd(&app, |d| async move { d.recover().await }, pcsu_core::device::RunState::Running).await
 }
 
 pub async fn stop(State(app): State<App>) -> Reply {

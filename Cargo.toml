@@ -3,10 +3,14 @@ resolver = "2"
 members = ["crates/pcsu-core", "crates/pcsu-server"]
 
 [workspace.package]
-version = "0.3.4"
+version = "0.3.5"
 edition = "2021"
 license = "MIT"
 
 [profile.release]
 lto = "thin"
 strip = true
+
+[patch.crates-io]
+libftd2xx = { path = "vendor/libftd2xx-0.33.1" }
+libftd2xx-ffi = { path = "vendor/libftd2xx-ffi-0.8.7" }

@@ -1,7 +1,7 @@
 //! Реальный USB-бэкенд через FTDI D2XX (feature `usb`, crate `libftd2xx`).
 //!
 //! ФИНАЛЬНАЯ модель протокола (эталонная трасса холодного запуска
-//! + разбор поведения приложения Velleman,
+//! `cold_run_1212_ok_today.log` + разбор FUN_004bbbb8/FUN_004bbd68,
 //! 11.12.2026): PROM-конфигурация FPGA — только «загрузчик» (бесконечный
 //! поток-заполнитель `31 60`+ff, на управляющие слова не реагирует);
 //! настоящая осциллографная машина = образ st_m.bit, загруженный в SRAM.
@@ -33,7 +33,7 @@
 //! Путь прошивки: по умолчанию образ генерится из встроенного st_m.bit
 //! (формула вскрыта побайтово, [`protocol::gen_cw_image`]); env
 //! `PCSU_FIRMWARE_CW` переопределяет путь готовым .cw из дампа RAM
-//! (например st_m_golden.cw из эталонного дампа).
+//! (например /home/dsh/scope/pclab/st_m_golden.cw).
 
 use std::time::{Duration, Instant};
 
@@ -87,6 +87,18 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 const FIRMWARE_CW_ENV: &str = "PCSU_FIRMWARE_CW";
 /// Максимальный чанк шины в фазе загрузки (трасса: 26×32768 + 26592).
 const LOAD_CHUNK_BUS: usize = 0x8000;
+
+/// Latency timer чипа: вендор ставит 44 мс. На Windows D2XX байты OUT-очереди
+/// стекают на шину именно этими тиками — паузы между стробами растягиваются
+/// наугад, и OFF/ON приходят не там, где их ждёт FPGA. PCSU_LATENCY_MS (1..=255)
+/// позволяет крутить значение без пересборки; молчаливый дефолт — вендорские 44.
+pub fn latency_setting_ms() -> u64 {
+    std::env::var("PCSU_LATENCY_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| (1..=255).contains(v))
+        .unwrap_or(44)
+}
 /// Бит-бэнг маска инициализации (spec.bitbang_mask, константа трассы).
 const BB_MASK: u8 = 0x07;
 
@@ -141,7 +153,7 @@ fn run_post_setup<S: PostSteps + ?Sized>(s: &mut S) -> Result<()> {
     s.purge_tx()?; // Purge(mask=2) из трассы
     s.reset()?; // FT_ResetDevice
     s.retry_count(1000)?; // SetResetPipeRetryCount(1000)
-    s.latency_ms(44)?; // SetLatencyTimer(44)
+    s.latency_ms(latency_setting_ms())?; // SetLatencyTimer(44)
     s.usb_params(8512, 256) // SetUSBParameters(8460→8512, 256)
 }
 
@@ -307,7 +319,9 @@ impl PcsuUsb {
         let mut ft = Usb::open_auto(&crate::usb_serial())?;
         // вечных блокировок не держим: подвешенную запись/чтение рвёт таймаутом,
         // разбираться будет лестница эскалации в capture_once
-        ft.set_timeouts(Duration::from_secs(5), Duration::from_secs(5))?;
+        // запись — 2 с: на Windows при выдёргивании кабеля FT_Write иначе висит
+        // до бесконечности, а лестница реабилитации за писателем не придёт
+        ft.set_timeouts(Duration::from_secs(5), Duration::from_secs(2))?;
 
         // --- ритуал из трассы, ничего лишнего
         ft.reset_channel()?;
@@ -383,9 +397,12 @@ impl PcsuUsb {
         let keep_fr = self.failed_reopens;
         let keep_rt = std::mem::take(&mut self.reopen_times);
         let keep_ds = self.desync_streak;
-        let keep_sf = self.slow_frames.max(2); // после перeоткрытия кадр
-                                               // идёт медленно — встречаем
-                                               // его терпеливо (8-с окно)
+        let keep_sf = self.slow_frames; // терпение переносим как есть:
+                                        // «медленный кадр после перeоткрытия»
+                                        // был следствием незаряженного ON,
+                                        // теперь сверху всегда rearm_clean
+                                        // (12.12: max(2) глушил быстрый
+                                        // ladder и топил marginal-канал)
         drop(self.ft.take()); // единственный FT_Close: Drop старого Ftdi;
                               // повторный close по переиспользованному номеру
                               // хэндла убил бы свежий контекст (проверено live)
@@ -414,9 +431,22 @@ impl PcsuUsb {
         log("реабилитация: полный USB-сброс (RECONFIG) + загрузка образа".to_string());
         let keep = self.settings.clone();
         let keep_state = self.state;
-        // закрыть D2XX-хэндл ДО сброса — ровно один раз через take()+Drop
-        drop(self.ft.take());
-        usb_full_reset()?;
+        // закрыть D2XX-хэндл ДО сброса — ровно один раз через take()+Drop.
+        // На Linux сброс делает sysfs/ioctl (хэндл не нужен), на Windows его
+        // делает сам драйвер D2XX — FT_ResetDevice, это тот же port reset
+        // (RECONFIG FPGA, стирание SRAM), только из закрытого хэндла не выйти.
+        let ft = self.ft.take();
+        #[cfg(unix)]
+        {
+            drop(ft);
+            usb_full_reset()?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut ft = ft.ok_or(Error::DeviceNotFound)?;
+            ft.reset_channel()?; // FT_ResetDevice: полный сброс устройства
+            drop(ft);
+        }
         // перeнумерация/инициализация PROM-загрузчика занимает несколько секунд;
         // D2XX в это время отвечает DEVICE_NOT_OPENED — набираемся терпения
         std::thread::sleep(Duration::from_millis(1500));
@@ -452,7 +482,7 @@ impl PcsuUsb {
     /// загрузка не нужна. Два кадра подряд читаем, чтобы первый мог быть
     /// хвостом прошлого вооружения.
     fn probe_scope(ft: &mut Usb) -> Result<bool> {
-        ft.latency_ms(44)?;
+        ft.latency_ms(latency_setting_ms())?;
         let spec = ProtocolSpec::cold_start();
         let settings = protocol::build_settings(
             protocol::PANEL_DEFAULT_VDIV,
@@ -510,7 +540,7 @@ impl PcsuUsb {
         Ok(false)
     }
 
-    /// Ритуал инициализации вендора: `SetBitMode(0x07,on)` → одиночные `FF FF FD F7`,
+    /// Ритуал FUN_004bbbb8: `SetBitMode(0x07,on)` → одиночные `FF FF FD F7`,
     /// между ними `GetBitMode` (DONE = бит3). Чтения ИНФОРМАЦИОННЫЕ: на Linux
     /// клоне GBM врёт, и в новой модели DONE вообще не критерий — грузим
     /// ВСЕГДА. По возврату бит-бэнг включён (в нём же идёт загрузка).
@@ -549,7 +579,7 @@ impl PcsuUsb {
         }
     }
 
-    /// Загрузка CONVERTED-образа в SRAM (эталонный цикл): encode LSB-first
+    /// Загрузка CONVERTED-образа в SRAM (цикл FUN_004bbbb8): encode LSB-first
     /// чанками по [`LOAD_CHUNK_BUS`] шинных байт, между чанками НЕ спать;
     /// после последнего чанка выдержать `total/1000 + 50 мс` прежде чем гасить
     /// бит-бэнг (иначе хвост потока зарежется сменой режима), затем
@@ -635,10 +665,20 @@ impl PcsuUsb {
         // оцифровки и залипал (замер 12.12: шквал перeоткрытий на каждом
         // переключении). 150 мс = кадр заведомо дописан и выдан, прибор в
         // простое; цена — десятые доли секунды на смену настройки.
-        const GAP: Duration = Duration::from_millis(150);
+        // PCSU_GAP_MS крутит выдержку без пересборки (эксперимент 12.12 по
+        // Windows: там записи приходят плотнее, чем через юниксовый usbfs).
+        static GAP: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+        let gap = *GAP.get_or_init(|| {
+            std::env::var("PCSU_GAP_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|v| (20..=2000).contains(v))
+                .map(Duration::from_millis)
+                .unwrap_or_else(|| Duration::from_millis(150))
+        });
         let e = self.last_strobe.elapsed();
-        if e < GAP {
-            std::thread::sleep(GAP - e);
+        if e < gap {
+            std::thread::sleep(gap - e);
         }
     }
 
@@ -835,6 +875,7 @@ impl PcsuUsb {
             }
             let mut started = Instant::now();
             let mut wait = Duration::ZERO;
+            let mut restart = false; // тяжёлая ступень кончена — наверх, там вооружат ON
             let mut esc = 0u8; // эскалация: 0=ждём, 1=rearm, 2=реабилитация, 3=Err
             loop {
                 let qs = self.ft()?.queue_status().map_err(map_err)?;
@@ -842,7 +883,38 @@ impl PcsuUsb {
                     wait = started.elapsed();
                     break;
                 }
-                if started.elapsed() >= poll_timeout {
+                // Живой прибор после ON отвечает первыми байтами за ~150 мс.
+                // Если на свежем healthy-канале в авто-режиме через 700 мс в
+                // FIFO НОЛЬ БАЙТ — канал залип ещё до оцифровки, и ждать
+                // штатные 2+4 с бессмысленно: ступень 0 (OFF→ON) тут не при
+                // чём, лечит только перeоткрытие хэндла. Замер 12.12 Windows:
+                // 13 с простоя на переключении против ~3 с с этим ранним
+                // прыжком. На деградировавшем приборе (slow_frames>0) и со
+                // взведённым триггером правило молчит — там тишина законна.
+                // Мёртвая тишина (после ON ни байта) видна через 700 мс, и
+                // ждать штатные 2+4 с бессмысленно — НО ступени лестницы
+                // идут в своём порядке: замер 12.12 Windows показал, что
+                // залипание посреди потока чинится именно ступенью 0
+                // (OFF→ON), а прыжок сразу на перeоткрытие превращает
+                // частые короткие сбои в самоподдерживающийся шторм.
+                // Укороченное окно: ступень 0 через 700 мс, ступень 1 через
+                // 1500 мс; на совсем деградировавшем приборе (терпение=3)
+                // возвращается прежнее долгое ожидание — там нулевой FIFO
+                // бывает законным.
+                let dead_fast = !self.settings.trgon
+                    && self.slow_frames <= 2
+                    && qs == 0
+                    && esc <= 1;
+                let wait_now = if dead_fast {
+                    if esc == 0 {
+                        Duration::from_millis(700)
+                    } else {
+                        Duration::from_millis(1500)
+                    }
+                } else {
+                    poll_timeout
+                };
+                if started.elapsed() >= wait_now {
                     let stage = if self.settings.trgon { 0u8 } else { esc };
                     // после каждой ступени даём прибору всё больше времени:
                     // OFF→ON оживает не мгновенно, торопливая следующая ступень
@@ -855,8 +927,12 @@ impl PcsuUsb {
                     } else {
                         std::cmp::min(base * 2, Duration::from_secs(8))
                     };
-                    log(format!("тишина: QS={qs}/{READY_BYTES} за {} мс, ступень {stage}",
-                        poll_timeout.as_millis()));
+                    log(format!(
+                        "тишина: QS={qs}/{READY_BYTES} за {} мс, ступень {stage}                          (esc={esc}, терпение={}, ждали {} мс)",
+                        poll_timeout.as_millis(),
+                        self.slow_frames,
+                        started.elapsed().as_millis()
+                    ));
                     match stage {
                         0 => {
                             // Тишина: голый OFF→дренаж→ON. Замер 11.12
@@ -928,9 +1004,16 @@ impl PcsuUsb {
                     // эскалацию (перeоткрытие, USB-сброс) замораживаем на
                     // переприменении — оно и есть штатный вендорский пинок.
                     if stage >= 1 {
-                        // после перeоткрытия/реабилитации первому кадру нужно
-                        // время на ритуал — не душить его ступенью 0 через 2 с
-                        poll_timeout = poll_timeout.max(Duration::from_secs(8));
+                        // Тяжёлую ступень отработали — из внутреннего цикла
+                        // НАВЕРХ. Он ON не пишет, а soft_reopen/hard_recover
+                        // после себя armed=false оставляют (или A878-строб,
+                        // который залипший FPGA не будит): ждать кадр внутри
+                        // было бессмысленно, и он ждал ровно то окно терпения
+                        // (замер 12.12: 8 с мёртвой тишины после каждого
+                        // перeоткрытия на обеих платформах). Наверху rearm_clean
+                        // штатно прогонит OFF→тишина→ON со выдержкой settle.
+                        restart = true;
+                        break;
                     }
                     if !self.settings.trgon { esc += 1; }
                     // тишина подряд = растущее терпение (ждём фронт триггера,
@@ -939,6 +1022,9 @@ impl PcsuUsb {
                     started = Instant::now();
                 }
                 std::thread::sleep(POLL_STEP);
+            }
+            if restart {
+                continue; // вооружение кадра наверху внешнего цикла
             }
             let qq = self.ft()?.queue_status().unwrap_or(usize::MAX);
             wlog("R8192", qq);
@@ -1053,7 +1139,14 @@ impl PcsuUsb {
         FrameMeta {
             sample_rate_hz: SAMPLES_PER_CHANNEL as f64 / (tdiv * 10.0),
             full_scale_mv: VDIV_MV_PER_DIV[self.settings.vdiv1 as usize],
-            ground_level: f64::from(i32::from(self.settings.ypos1) + 0x80),
+            // Ноль сырых отсчётов НЕ зависит от POS-регистра (замер: при
+            // ypos ±100 данные не сдвигаются ни на LSB). Раньше сюда
+            // подставляли текущий ypos1, и перетаскивание трассы дёргало
+            // ноль в противоход экранному смещению — картинка пружинила
+            // обратно (12.12). Держим константу: 0x80 + дефолтный ypos1.
+            // 0x80 плюс стартовое слово POS из трассы (−9): реальный ноль
+            // шины = 119, и он не зависит от POS (замер: данные не сдвигаются).
+            ground_level: 119.0,
         }
     }
 
@@ -1155,6 +1248,12 @@ impl Device for PcsuUsb {
         self.last_strobe = Instant::now();
         self.state = RunState::Running;
         Ok(())
+    }
+
+    fn recover(&mut self) -> Result<()> {
+        // «вынь и вставь шнур» извне: RECONFIG + загрузка образа + ран
+        self.hard_recover()?;
+        self.run()
     }
 
     fn stop(&mut self) -> Result<()> {

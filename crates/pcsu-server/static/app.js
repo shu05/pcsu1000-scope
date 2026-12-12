@@ -81,7 +81,13 @@ async function pollStatus(){
     $("st-port").textContent = s.port ?? "—";
     streamFps = s.stream_fps ?? 0; statusAge = s.frame_age_ms;
     $("st-fps").textContent = streamFps ? streamFps.toFixed(1) : "—";
-    $("st-age").textContent = (s.frame_age_ms ?? "—");
+    // armed-режим без фронта — картинка держит последний кадр, и это выглядит
+    // как зависание (12.12: TrgOn + уровень выше сигнала приняли за «висит,
+    // нет сигнала»). Объясняем словами: ждём фронт, а не висим.
+    const ageMs = s.frame_age_ms ?? null;
+    const waitTrg = (s.state==="running"||s.state==="single")
+                    && s.trgon===true && ageMs!=null && ageMs>1500;
+    $("st-age").textContent = waitTrg ? "ждём фронт триггера" : (ageMs ?? "—");
     trigLevelLabel();
     $("conn-info").textContent = (s.backend||"") + " · v" + (s.version||"?");
     if(!ui.offline && Date.now() - ui.lastPostTs > 3000 && s.vdiv1 !== undefined){
@@ -130,8 +136,9 @@ function wsConnect(){
 // ---------- координаты ----------
 // цифровой зум поверх настроек прибора: независимый по каждой оси
 const ZOOM_STEPS = [1,2,5,10,20,50,100,200,500,1000];
-ui.hz = 1; ui.vz = [1,1]; ui.vPanPx = [0,0]; ui.pan = null;
-ui.posV = [0,0];   // Position как вольты смещения трассы (экранный, как у вендора)
+ui.hz = 1; ui.vz = [1,1]; ui.vPanPx = [0,0]; ui.pan = null; ui.panCh = 0; ui.panMode = "chan";
+ui.posV = [0,0];   // Position как вольты смещения трассы
+ui.vShiftPx = 0;   // общий вертикальный скролл всего окна — ПИКСЕЛИ, обе трассы одинаково
 function zoomStep(cur, dir){
   let i = ZOOM_STEPS.indexOf(cur);
   if(i < 0){ i = 0; while(i < ZOOM_STEPS.length && ZOOM_STEPS[i] < cur) i++; }
@@ -156,6 +163,35 @@ function refreshShiftUI(){          // ползунок/показометр/п�
   sl.value=String(Math.round(t*1e6));
   $("ro-shift").textContent=fmtS(t);
   if(document.activeElement!==$("in-shift")) $("in-shift").value = ui.shiftN ? fmtS(t) : "";
+}
+// Vert shift: движение хранится в пикселях (весь контент едет одинаково при
+// любом зуме каналов), а показывается и задаётся в ЕДИНИЦАХ ВЕРТИКАЛЬНОЙ
+// ШКАЛЫ активного канала — мВ/В или делениях; знак как у Position: плюс =
+// содержимое выше. Ползунок и поле ввода синхронны, менять можно там и там.
+function vShiftVolts(){ return -ui.vShiftPx * effVPerDiv(ui.activeCh) / ppdY; }
+function setVShiftVolts(v){
+  const px=-v/effVPerDiv(ui.activeCh)*ppdY;
+  ui.vShiftPx=Math.max(-H,Math.min(H,px));
+}
+function refreshVshiftUI(){
+  const limMv=Math.round(10*effVPerDiv(ui.activeCh)*1000);   // ±10 делений шкалы
+  const v=vShiftVolts();
+  const sl=$("rng-vshift"); sl.min=String(-limMv); sl.max=String(limMv);
+  sl.step=String(Math.max(1,Math.round(limMv/500)));
+  sl.value=String(Math.round(v*1000));
+  $("ro-vshift").textContent=fmtV(v);
+  if(document.activeElement!==$("in-vshift"))
+    $("in-vshift").value = v ? fmtV(v) : "";
+}
+function parseVoltsDiv(str){        // "120mV" | "0.5V" | "3div" | "150px"
+  const t=String(str).trim().toLowerCase().replace(",",".");
+  let m=t.match(/^([-+]?[\d.]+)\s*(mv|v|div|px)?$/); if(!m) return NaN;
+  const v=parseFloat(m[1]); if(!isFinite(v)) return NaN;
+  const u=m[2]||"v";
+  if(u==="mv") return v/1000;
+  if(u==="div") return v*effVPerDiv(ui.activeCh);
+  if(u==="px") return -v*effVPerDiv(ui.activeCh)/ppdY;       // пиксели → шкала со знаком вверх
+  return v;
 }
 function effTPerDiv(){ return TIME_S[cfg.time] / ui.hz; }
 // Position — ЭКРАННОЕ смещение в вольтах: ±5 делений текущей шкалы в любую
@@ -198,7 +234,7 @@ function setLevelFromText(e){                        // «-0.2V», «-50mV» и�
   cfg.trglevel=c; $("trglevel").value=String(c); patchCfg({trglevel:c}); trigLevelLabel();
   e.target.value="";
 }
-function posOffPx(ch){ return - ui.posV[ch] / effVPerDiv(ch) * ppdY; }
+function posOffPx(ch){ return -ui.posV[ch] / effVPerDiv(ch) * ppdY + ui.vShiftPx; }
 function posField(ch){ const el=$("ro-pos"+ch); if(document.activeElement!==el) el.value=fmtV(ui.posV[ch]); }
 function setPosFromText(ev,ch){                 // ручной ввод позиции в вольтах/делений
   const el=ev.target||ev, lim=5*effVPerDiv(ch), v=parseTime(el.value, effVPerDiv(ch), 1);
@@ -489,7 +525,14 @@ function pxToCurX(x){
   return Math.max(1,Math.min(NPTS/2-1, Math.round(xToF(x)*NPTS/frame.fs)));
 }
 function pxToCurY(y){
-  if(ui.mode==="scope") return Math.max(0,Math.min(255,Math.round(yToCounts(y,ui.activeCh))));
+  // scope: линейка ходит по всему экрану, а не только по counts 0..255 —
+  // при Position/Vert shift видимый диапазон вольтов шире шкалы АЦП
+  // (12.12: «не могу поднять линейку выше, упор срабатывает»)
+  if(ui.mode==="scope"){
+    const v=yToCounts(y,ui.activeCh);
+    const a=yToCounts(0,ui.activeCh), b=yToCounts(H,ui.activeCh);
+    return Math.round(Math.max(Math.min(a,b), Math.min(Math.max(a,b), v)));
+  }
   if(ui.mode==="sa") return +yToDb(y).toFixed(1);
   return Math.round(specYToF(y));
 }
@@ -497,6 +540,21 @@ function pxToCurY(y){
 // — время относительно точки триггера, слева у жирных горизонтальных —
 // напряжение относительно земли активного канала. Учитывают цифровой
 // зум и панораму, в режимах спектра/спектрограммы не рисуются.
+// Жирная горизонтальная линия нуля: там, где шкала показывает 0 вольт
+// (уровень GND активного канала). Едет вместе с Position и Vert shift,
+// поскольку считает координату через countsToY. (12.12: просьба владельца
+// привязать «жирную линию» к нулю шкалы.)
+function drawZeroLine(){
+  if(!frame || ui.mode!=="scope") return;
+  const y = Math.round(countsToY(frame.gnd, ui.activeCh));
+  if(y<-2||y>H+2) return;
+  ctx.save();
+  ctx.strokeStyle="rgba(174,188,203,.55)"; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.moveTo(0,y+.5); ctx.lineTo(W,y+.5); ctx.stroke();
+  ctx.fillStyle="#aebccb"; ctx.font="10px monospace"; ctx.textBaseline="alphabetic";
+  ctx.fillText("0 V", W-32, Math.max(11,Math.min(H-3,y-4)));
+  ctx.restore();
+}
 function drawDivLabels(){
   if(!ui.divLabels || !frame || ui.mode!=="scope") return;
   ctx.save();
@@ -544,8 +602,14 @@ function drawCursors(){
     ctx.fillStyle="#e6edf3";
     ctx.fillText("Δt="+fmtS(dt)+"  1/Δt="+fmtHz(inv), Math.min(W-260,(x1+x2)/2-60), 40);
     const dvV=(c.y1-c.y2)*frame.fsmv/256/1000;
-    ctx.fillText("Y1="+c.y1+" Y2="+c.y2, W-120, y1-4>12?y1-4:y1+12);
-    ctx.fillText("ΔV="+fmtV(dvV), W-120, y2+12<H-4?y2+12:y2-4);
+    // подписи линеек — в единицах вертикальной шкалы (вольты относительно земли),
+    // не в сырых counts АЦП (12.12, просьба владельца)
+    const vy1=(c.y1-frame.gnd)*frame.fsmv/256/1000, vy2=(c.y2-frame.gnd)*frame.fsmv/256/1000;
+    // каждая подпись — у своей линейки (12.12: «переставить на вторую линейку»),
+    // ΔV — между линейками, как в SA/spectro
+    ctx.fillText("Y1 "+fmtV(vy1), W-150, y1-4>12?y1-4:y1+26);
+    // Y2 и ΔV — обе подписи на второй линейке (12.12: «ΔV оставь на второй линейке»)
+    ctx.fillText("Y2 "+fmtV(vy2)+"   ΔV="+fmtV(dvV), W-260, y2+12<H-4?y2+12:y2-4);
     readout = "Δt "+fmtS(dt)+" | f "+fmtHz(inv)+" | ΔV "+fmtV(dvV);
   } else {
     const f1 = ui.mode==="sa" ? c.x1*frame.fs/NPTS : c.y1;   // в spectro курсоры частоты — горизонтальные
@@ -803,11 +867,31 @@ function refTick(){                          // плавная автоподс�
 }
 function updateRefLabel(){ $("ro-ref").textContent=fmtDb(sa.ref); }
 function cursorDefaults(){
-  if(ui.mode==="scope") return {x1:TRIG_IDX-800, x2:TRIG_IDX+400, y1:190, y2:66};
+  if(ui.mode==="scope"){
+    // 12.12: фиксированные TRIG±800/400 при зуме и сдвиге уезжали за край —
+    // дефолт садим на видимое окно: 30% и 70% ширины
+    const n0=xToN(0), n1=xToN(W);
+    if(isFinite(n0)&&isFinite(n1)&&n1>n0)
+      return {x1:Math.round(n0+(n1-n0)*0.30), x2:Math.round(n0+(n1-n0)*0.70), y1:190, y2:66};
+    return {x1:TRIG_IDX-800, x2:TRIG_IDX+400, y1:190, y2:66};
+  }
   const bx=Math.floor(NPTS/2);
   const y1 = ui.mode==="sa" ? -30 : Math.round(fMax()/4);
   const y2 = ui.mode==="sa" ? -70 : Math.round(fMax()/8);
   return {x1:Math.floor(bx*.33), x2:Math.floor(bx*.66), y1, y2};
+}
+function ensureCursorsVisible(){          // x-курсоры внутрь зоны видимости
+  if(ui.mode!=="scope"||!frame) return;
+  const n0=Math.ceil(xToN(0))+4, n1=Math.floor(xToN(W))-4;
+  if(n1<=n0) return;
+  const cl=v=>Math.max(n0,Math.min(n1,v));
+  let moved=false;
+  for(const k of ["x1","x2"]){ const v=cl(ui.cur[k]); if(v!==ui.cur[k]){ ui.cur[k]=v; moved=true; } }
+  if(moved && Math.abs(ui.cur.x2-ui.cur.x1)<8){    // после клампа не склеивать в одну
+    const mid=(ui.cur.x1+ui.cur.x2)/2, half=Math.max(8,(n1-n0)*0.2);
+    ui.cur.x1=Math.round(Math.max(n0,mid-half));
+    ui.cur.x2=Math.round(Math.min(n1,mid+half));
+  }
 }
 function setMode(m){
   ui.mode=m;
@@ -850,6 +934,7 @@ function render(){
   if(ui.vis[1]) drawTrace(1);
   drawMeasMarkers();
   drawTrigMarker();
+  drawZeroLine();
   drawDivLabels();
   drawCursors();
   drawCornerReadouts();
@@ -886,7 +971,7 @@ function syncPanel(){
   trigLevelLabel();
   // зум-индикаторы и расширение диапазона сдвига при горизонтальном зуме
   setZin("ro-z0",ui.vz[0]); setZin("ro-z1",ui.vz[1]); setZin("ro-zh",ui.hz);
-  refreshShiftUI();
+  refreshShiftUI(); refreshVshiftUI();
   $("eye0").classList.toggle("on",ui.vis[0]); $("eye1").classList.toggle("on",ui.vis[1]);
   document.querySelectorAll(".sec[data-ch]").forEach(s=>
     s.classList.toggle("active", +s.dataset.ch===ui.activeCh));
@@ -894,15 +979,21 @@ function syncPanel(){
 
 // дебаунс для слайдеров
 function debounce(fn, ms){ let t=null; return (...a)=>{ clearTimeout(t); t=setTimeout(()=>fn(...a),ms); }; }
+// общая отправка POS: слайдер, поле, перетаскивание трассы — все сюда
+const posSave = debounce(()=>{ syncPosRegs(); patchCfg({ypos1:cfg.ypos1,ypos2:cfg.ypos2}); }, 150);
 
 function wirePanel(){
   seg("vdiv0", VDIV_LABELS, "vdiv1"); seg("vdiv1", VDIV_LABELS, "vdiv2");
   seg("coup0", COUP_LABELS, "coup1"); seg("coup1", COUP_LABELS, "coup2");
   seg("time", TIME_LABELS, "time", {etsFrom:ETS_FROM});
   seg("trgsrc", SRC_LABELS, "trgsrc"); seg("trgedge", EDGE_LABELS, "trgedge");
-  const posDeb = {0:debounce(v=>patchCfg({ypos1:v}),150), 1:debounce(v=>patchCfg({ypos2:v}),150)};
-  $("pos0").oninput=e=>{ui.posV[0]=+e.target.value/1000;posField(0);syncPosRegs();posDeb[0](cfg.ypos1);};
-  $("pos1").oninput=e=>{ui.posV[1]=+e.target.value/1000;posField(1);syncPosRegs();posDeb[1](cfg.ypos2);};
+  // Position: пока держим — только рисуем; в прибор уходит одно финальное
+  // значение в момент отпускания (input→change у слайдера, mouseup у трассы).
+  // 12.12: дебаунс 150 мс спамил apply посреди перетаскивания и заливал ph
+  $("pos0").addEventListener("change",()=>patchCfg({ypos1:cfg.ypos1}));
+  $("pos1").addEventListener("change",()=>patchCfg({ypos2:cfg.ypos2}));
+  $("pos0").oninput=e=>{ui.posV[0]=+e.target.value/1000;posField(0);syncPosRegs();};
+  $("pos1").oninput=e=>{ui.posV[1]=+e.target.value/1000;posField(1);syncPosRegs();};
   $("ro-pos0").onchange=e=>setPosFromText(e,0);
   $("ro-pos1").onchange=e=>setPosFromText(e,1);
   const lvlDeb = debounce(v=>patchCfg({trglevel:v}),150);
@@ -922,8 +1013,14 @@ function wirePanel(){
     const t=parseTime(e.target.value), fs=shiftFs(), lim=Math.max(3072, Math.round(NPTS*(1-1/ui.hz)));
     if(!isFinite(t)){ e.target.classList.add("bad"); setTimeout(()=>e.target.classList.remove("bad"),900); refreshShiftUI(); return; }
     const maxT=lim/fs; ui.shiftN=Math.round(Math.max(-maxT,Math.min(maxT,t))*fs); refreshShiftUI(); };
+  $("rng-vshift").oninput=e=>{setVShiftVolts(+e.target.value/1000);refreshVshiftUI();};
+  $("in-vshift").onchange=e=>{                       // ручной ввод: 120mV / 0.5V / 3div
+    const v=parseVoltsDiv(e.target.value);
+    if(!isFinite(v)){ e.target.classList.add("bad"); setTimeout(()=>e.target.classList.remove("bad"),900); refreshVshiftUI(); return; }
+    setVShiftVolts(v); refreshVshiftUI(); };
   $("chk-phosphor").onchange=e=>{ui.phosphor=e.target.checked;};
-  $("chk-cursors").onchange=e=>{ui.cursorsOn=e.target.checked;$("cursor-readout").textContent="";};
+  $("chk-cursors").onchange=e=>{ui.cursorsOn=e.target.checked;$("cursor-readout").textContent="";
+    if(e.target.checked) ensureCursorsVisible();};   // включили — курсоры в кадре
   $("chk-divlabels").onchange=e=>{ui.divLabels=e.target.checked;};
   $("btn-cursor-reset").onclick=()=>{ ui.cur=cursorDefaults(); ui.sel=null; };
   $("btn-run").onclick=()=>apiPost("/api/run");
@@ -946,8 +1043,9 @@ function wirePanel(){
     else ui.hz = zoomStep(ui.hz, dir);
     syncPanel();
   }, {passive:false});
-  cv.addEventListener("dblclick", ()=>{        // двойной клик — сброс зума/пана
-    ui.hz=1; ui.vz=[1,1]; ui.vPanPx=[0,0]; syncPanel();
+  cv.addEventListener("dblclick", ()=>{        // двойной клик — сброс зума/пана/позиций
+    ui.hz=1; ui.vz=[1,1]; ui.vPanPx=[0,0]; ui.posV=[0,0]; ui.vShiftPx=0;
+    syncPosRegs(); posSave(); syncPanel();
   });
   // --- режимы и SA-панель: локальные сегменты (сервера не касаются) ---
   segLocal("mode", ["SCOPE","SA","SPECTRO"], i=>setMode(SA_MODES[i]));
@@ -997,7 +1095,7 @@ function fitVdivIdx(ppCounts){ // минимально подходящий V/di
 function doAuto(fitOnly){
   if(!frame) return;
   if(ui.mode!=="scope"){ autoRef(); return; }   // в SA/Fit — подстройка Ref по пику
-  ui.hz=1; ui.vz=[1,1]; ui.vPanPx=[0,0]; ui.posV=[0,0]; syncPosRegs();   // Auto/Fit начинают с чистого вида
+  ui.hz=1; ui.vz=[1,1]; ui.vPanPx=[0,0]; ui.posV=[0,0]; ui.vShiftPx=0; syncPosRegs();   // Auto/Fit начинают с чистого вида
   recomputeMeasurements();
   const m = ui.mvals; if(!m) return;
   const patch = {};
@@ -1027,21 +1125,53 @@ function canvasPos(ev){
 }
 cv.addEventListener("mousedown", ev=>{
   if(!frame) return;
-  if(!ui.cursorsOn){                     // без курсоров — перетаскивание панорамит
-    if(ui.mode==="scope"){ ui.pan=canvasPos(ev); cv.style.cursor="grabbing"; }
+  const p=canvasPos(ev);
+  // ближайшая видимая трасса в пределах tol px по вертикали; при равенстве —
+  // активный канал; null если рядом трасс нет
+  const traceAt=(tol)=>{
+    if(ui.mode!=="scope"||!fbuf) return null;
+    let best=null,bd=tol;
+    for(let ch=0;ch<2;ch++){
+      if(!ui.vis[ch]) continue;
+      const cs=ch?fbuf.ch2:fbuf.ch1;
+      if(!cs||!cs.length) continue;
+      // трасса рисуется полосой min..max по всем отсчётам ширины пикселя —
+      // и кликаем мы по видимой полосе, а не по одному отсчёту (12.12:
+      // шумный CH1 «не хватался», клик уходил в скролл окна).
+      const nA=Math.max(0,Math.floor(xToN(p.x-2))), nB=Math.min(cs.length-1,Math.ceil(xToN(p.x+2)));
+      let lo=255,hi=0;
+      for(let k=nA;k<=nB;k++){ const c=cs[k]; if(c<lo)lo=c; if(c>hi)hi=c; }
+      const yTop=countsToY(hi,ch), yBot=countsToY(lo,ch);   // больше counts = выше
+      const d = p.y<yTop ? yTop-p.y : (p.y>yBot ? p.y-yBot : 0);   // внутри полосы — 0
+      if(d<bd-0.01||(d<bd+0.01&&ch===ui.activeCh&&best!==null)){bd=d;best=ch;}
+    }
+    return best;
+  };
+  // два режима вертикального драга (12.12, по просьбе владельца): схватил за
+  // ТРАССУ — двигается только этот канал (Position); схватил за пустое место —
+  // двигается ВСЁ ОКНО целиком (Vert shift: обе трассы и нулевая линия вместе).
+  const beginPan=(mode,ch)=>{ ui.pan=p; ui.panMode=mode; ui.panCh=(mode==="chan"?ch:null);
+                              ui.panMoved=false; cv.style.cursor="grabbing"; };
+  if(!ui.cursorsOn){
+    if(ui.mode==="scope"){ const th=traceAt(12); beginPan(th===null?"win":"chan",th); }
     return;
   }
-  const p=canvasPos(ev), c=ui.cur;
-  const near=(a,b)=>Math.abs(a-b)<7;
+  // с включёнными курсорами приоритет такой: схваченная ЛИНИЯ курсора (6 px)
+  // двигает курсор; промах по курсорам, но попадание по трассе (10 px) —
+  // двигает ТРАССУ (Position/панорама). Раньше любое нажатие уводило ближайший
+  // курсор, и перетащить трассу на трассу при включённых курсорах было
+  // невозможно (12.12, жалоба пользователя).
+  const near=(a,b)=>Math.abs(a-b)<6;
+  const c=ui.cur;
   const x1=xCurToPx(c.x1),x2=xCurToPx(c.x2);
   const y1=yCurToPx(c.y1),y2=yCurToPx(c.y2);
   let hit=null;
   if(near(p.x,x1)&&ui.mode!=="spectro")hit="x1"; else if(near(p.x,x2)&&ui.mode!=="spectro")hit="x2";
   else if(near(p.y,y1))hit="y1"; else if(near(p.y,y2))hit="y2";
-  else { // ближайший курсор едет к клику
-    const d=[["x1",Math.abs(p.x-x1)],["x2",Math.abs(p.x-x2)],["y1",Math.abs(p.y-y1)],["y2",Math.abs(p.y-y2)]];
-    if(ui.mode==="spectro") d.splice(0,2);      // вертикальных курсоров в spectro нет
-    d.sort((a,b)=>a[1]-b[1]); hit=d[0][0];
+  if(hit===null){
+    const th=traceAt(10);
+    if(th!==null){ beginPan("chan",th); return; }
+    beginPan("win"); return;                    // пустое место — скролл всего окна
   }
   ui.sel=hit; ui.drag=hit; moveCursorTo(hit,p);
 });
@@ -1055,10 +1185,27 @@ window.addEventListener("mousemove", ev=>{
     const lim=+$("rng-shift").max;
     ui.shiftN=Math.max(-lim, Math.min(lim, Math.round(ui.shiftN - dx*sppx)));
     refreshShiftUI();
-    ui.vPanPx[ui.activeCh]+=dy;                    // трасса следует за курсором
+    if(ui.panMode==="win"){
+      // пустое место: весь контент под рукой — vShiftPx в пикселях, экран
+      // целиком; показометр Vert shift пересчитывается в единицы шкалы
+      if(dy){ ui.vShiftPx=Math.max(-H,Math.min(H,ui.vShiftPx+dy)); refreshVshiftUI(); }
+    } else {
+      // захват за трассу: вертикаль — Position этого канала; шаг счёта от
+      // экранных пикселей через effVPerDiv — цифровой зум учтён.
+      const ch=ui.panCh??ui.activeCh;
+      const dv=-dy*effVPerDiv(ch)/ppdY;            // вниз → трасса ниже → posV меньше
+      const plim=5*effVPerDiv(ch);                 // тот же предел, что у слайдера
+      ui.posV[ch]=Math.max(-plim, Math.min(plim, ui.posV[ch]+dv));
+      syncPosRegs(); posField(ch);
+      const sl=$("pos"+ch); if(sl) sl.value=String(Math.round(ui.posV[ch]*1000));
+      if(dy) ui.panMoved=true;                     // в прибор — только финал на mouseup
+    }
   }
 });
-window.addEventListener("mouseup", ()=>{ ui.drag=null; ui.pan=null; cv.style.cursor=""; });
+window.addEventListener("mouseup", ()=>{
+  if(ui.pan && ui.panMoved) posSave();             // одно значение в последний момент
+  ui.drag=null; ui.pan=null; ui.panMoved=false; cv.style.cursor="";
+});
 function moveCursorTo(id,p){
   if(!id||!frame) return;
   const c=ui.cur;

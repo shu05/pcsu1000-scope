@@ -40,7 +40,9 @@ impl Usb {
     /// явный PCSU_BACKEND=d2xx для сравнений.
     pub fn open_auto(serial: &str) -> Result<Self> {
         let be = std::env::var("PCSU_BACKEND").unwrap_or_default();
-        if be.eq_ignore_ascii_case("d2xx") {
+        // На Windows D2XX — родная дорожка: прибор сидит на ftdibus, а
+        // libusb-каналу там нечем взять интерфейс. Молчаливый дефолт — D2XX.
+        if be.eq_ignore_ascii_case("d2xx") || (be.is_empty() && cfg!(windows)) {
             Self::open_d2xx(serial)
         } else {
             Ok(Self::Raw(Box::new(RawLink::open(serial)?)))
@@ -49,6 +51,10 @@ impl Usb {
 
     #[cfg(feature = "usb")]
     pub fn open_d2xx(serial: &str) -> Result<Self> {
+        // FT_SetVIDPID существует только в юниксовой D2XX: там чипы с чужими
+        // VID/PID иначе в список не попадают. На Windows привязку делает
+        // INF-драйвер ftdibus, а не вызов из приложения.
+        #[cfg(unix)]
         libftd2xx::set_vid_pid(crate::USB_VID, crate::USB_PID)
             .map_err(crate::ftdi::map_err)?;
         let ft = libftd2xx::Ftdi::with_serial_number(serial)
