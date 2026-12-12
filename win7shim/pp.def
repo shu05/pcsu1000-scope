@@ -1,0 +1,2 @@
+LIBRARY pcsuwin7
+EXPORTS ProcessPrng @1

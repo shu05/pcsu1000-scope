@@ -62,6 +62,11 @@ library and rebinds it to the scope's non-standard VID/PID on Linux.
 2. Download `pcsu.exe` from Releases (or build it yourself, see below) and run
    `pcsu.exe serve` — the browser opens automatically at `http://localhost:8080/`.
 
+**Windows 7 x64**: the plain build needs Windows 10+. On Windows 7 use the
+release zip with the two compatibility DLLs, or patch your own build with
+`win7shim/patch_win7.py` and keep `pcsuwin7*.dll` next to the exe —
+see [`win7shim/README.md`](win7shim/README.md).
+
 Each unit has its own USB serial number. The default target is the first
 production serial; set yours with the environment variable `PCSU_SERIAL`
 (find it with `pcsu status`, Device Manager, or `lsusb -v -d 10cf:1000`).

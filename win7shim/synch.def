@@ -1,0 +1,2 @@
+LIBRARY pcsuwin7synch
+EXPORTS WaitOnAddress @1 WakeByAddressSingle @2 WakeByAddressAll @3
