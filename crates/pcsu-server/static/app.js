@@ -135,6 +135,7 @@ function wsConnect(){
     fbuf.ch1.set(u8.subarray(0, NPTS));
     fbuf.ch2.set(u8.subarray(NPTS, NPTS*2));
     frameAt = performance.now();
+    if(csvRec) csvIngest(frame);
   };
   ws.onclose = () => setTimeout(wsConnect, 1000);
   ws.onerror = () => ws.close();
@@ -1436,20 +1437,59 @@ $("btn-snap").onclick=async ()=>{
   composeShot().toBlob(async b=>{ if(!b) return;
     download(new Blob([await pngAddText(b, "ScopeScale", JSON.stringify(shotMeta()))],{type:"image/png"}), fname("png")); }, "image/png");
 };
-let rec=null, recChunks=[], recT0=0;
+let rec=null, recChunks=[];
 $("btn-rec").onclick=()=>{
   if(!rec){
     const mime=["video/webm;codecs=vp9","video/webm;codecs=vp8","video/webm"].find(m=>window.MediaRecorder&&MediaRecorder.isTypeSupported(m));
     rec=new MediaRecorder(cv.captureStream(30), mime?{mimeType:mime,videoBitsPerSecond:8000000}:undefined);
     recChunks=[]; rec.ondataavailable=e=>{ if(e.data.size) recChunks.push(e.data); };
-    rec.onstop=()=>{ const M=shotMeta();
-      M.recording={duration_s:+((performance.now()-recT0)/1000).toFixed(2), container:"webm", fps:30};
-      download(new Blob(recChunks,{type:"video/webm"}), fname("webm"));
-      download(new Blob([JSON.stringify(M,null,1)],{type:"application/json"}), fname("scales.json"));
+    rec.onstop=()=>{
+      download(new Blob(recChunks,{type:"video/webm"}), fname("webm"));   // 13.12: scales.json убран по команде владельца — только видео
       rec=null; $("btn-rec").textContent="Rec"; $("btn-rec").classList.remove("live"); };
-    recT0=performance.now(); rec.start(1000);
+    rec.start(1000);
     $("btn-rec").textContent="Stop"; $("btn-rec").classList.add("live");
   } else rec.stop();
+};
+
+// ---------- Запись сигнала в CSV ----------
+// Владелец 13.12: кнопка + длительность в миллисекундах; формат — две колонки
+// ch1,ch2 в вольтах каждой своей шкалы ((count−gnd)·fsmv/256/1000 В), числа в
+// формате 0.00000000: восемь знаков после запятой = 10 нВ, заметно тоньше
+// требуемого 1 мкВ. Строки идут в порядке отсчётов кадра; шаг по времени
+// между ними = 1/fs (fs виден в подвале панели и в имени не дублируется).
+let csvRec=null, csvLastSeq=-1;
+function csvIngest(fr){
+  if(!csvRec || fr.seq===csvLastSeq) return;              // повторы кадров — мимо
+  csvLastSeq=fr.seq;
+  const g=fr.gnd, k1=fsmvOf(0)/256/1000, k2=fsmvOf(1)/256/1000;
+  let s="";
+  for(let i=0;i<NPTS && csvRec.n<csvRec.target;i++,csvRec.n++){
+    let a=((fbuf.ch1[i]-g)*k1).toFixed(8), b=((fbuf.ch2[i]-g)*k2).toFixed(8);
+    if(a==="-0.00000000") a="0.00000000";                 // минус у нулевого отсчёта некрасив
+    if(b==="-0.00000000") b="0.00000000";
+    s+=a+","+b+"\n";
+  }
+  csvRec.chunks.push(s);
+  if(csvRec.n>=csvRec.target){ csvFinish(); return; }
+  const left=(csvRec.target-csvRec.n)/(fr.fs||fsNom());
+  $("btn-csvrec").textContent="Stop "+(left>=1?Math.ceil(left)+"s":(left*1000|0)+"ms");
+}
+function csvFinish(){
+  const rec=csvRec; csvRec=null;
+  $("btn-csvrec").textContent="Rec CSV"; $("btn-csvrec").classList.remove("live");
+  if(!rec || !rec.n) return;
+  download(new Blob(rec.chunks,{type:"text/csv"}), fname("csv"));
+}
+$("btn-csvrec").onclick=()=>{
+  if(csvRec){ csvFinish(); return; }                      // второй клик — досрочная остановка
+  const ms=Math.round(parseFloat(String($("csv-ms").value).replace(",",".")));
+  if(!(ms>=1&&ms<=60000)){ const el=$("csv-ms"); el.classList.add("bad"); setTimeout(()=>el.classList.remove("bad"),900); return; }
+  if(!frame){ alert("Кадры не идут — сначала запустите прибор кнопкой RUN."); return; }
+  const n=Math.round(ms*(frame.fs||fsNom())/1000);
+  if(n>8e6 && !confirm("Будет записано "+n.toLocaleString("ru-RU")+" строк (~"+Math.round(n*26/1048576)+" МБ). Записывать?")) return;
+  apiPost("/api/run");                                    // запись со стоящего потока бессмысленна
+  csvRec={chunks:[],n:0,target:n}; csvLastSeq=frame.seq;  // уже показанный кадр не повторяем
+  $("btn-csvrec").textContent="Stop"; $("btn-csvrec").classList.add("live");
 };
 
 // ---------- Синхронизация экранного состояния с сервером ----------

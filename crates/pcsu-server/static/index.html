@@ -31,7 +31,8 @@
       <button id="btn-cursor-reset" class="tiny">Reset cursors</button>
       <label><input type="checkbox" id="chk-phosphor"> Phosphor</label>
       <button id="btn-snap" class="tiny" title="Снимок экрана PNG: линейки нарисованы, все масштабы встроены в метаданные tEXt">Snap</button>
-      <button id="btn-rec" class="tiny" title="Запись экрана в webm + файл масштабов scales.json">Rec</button>
+      <button id="btn-rec" class="tiny" title="Запись экрана в webm">Rec</button>
+      <button id="btn-csvrec" class="tiny" title="Запись сигнала обоих каналов в CSV-файл: две колонки — CH1 и CH2 в вольтах каждой своей шкалы (формат 0.00000000, точность тоньше 1 мкВ)">Rec CSV</button><input type="text" id="csv-ms" class="numin" value="1000" style="width:64px" title="Длительность записи в миллисекундах"><span style="color:var(--dim);font-size:12px">мс</span>
       <label>Window shift <input type="range" id="rng-shift" min="-3072" max="3072" value="0" step="1"><span class="mono readout" id="ro-shift"></span></label>
       <input type="text" id="in-shift" class="numin" placeholder="1.5ms · 2div" title="Можно ввести руками: 1.5ms, 200µs, 2div (деления текущей шкалы)">
       <label class="vshift-ui">Vert shift <input type="range" id="rng-vshift" min="-5000" max="5000" value="0" step="10"><span class="mono readout" id="ro-vshift"></span></label>

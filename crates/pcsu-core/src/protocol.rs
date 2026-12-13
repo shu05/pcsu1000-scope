@@ -667,7 +667,7 @@ pub fn encode_stop(spec: &ProtocolSpec, s: &Settings) -> Result<WireFrame> {
     Ok(cw_for(spec, s, false, false))
 }
 
-/// Инициализационный ритуал — эталонная трасса `golden-trace-1212`
+/// Инициализационный ритуал — эталонная трасса `golden-trace-1212_ok_today`
 /// (11.12): `OpenEx(BY_SERIAL "YEL952TL")` → `FT_ResetDevice` →
 /// `SetBitMode(0x07,en=1)` → одиночные записи `FF FF FD F7` с `GetBitMode`
 /// между ними (после `FD` DONE=0, после `F7` DONE=1; на Linux GBM врёт —

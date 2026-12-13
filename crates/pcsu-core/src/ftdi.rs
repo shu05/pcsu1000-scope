@@ -998,7 +998,7 @@ impl PcsuUsb {
         if ets_live && self.settings.is_ets() && !self.ets_gave_up {
             return self.capture_ets(Instant::now() + timeout.max(FRAME_TIMEOUT));
         }
-        // Эталонный цикл оцифровки (12.12 вечер, трасса golden-trace-1212):
+        // Эталонный цикл оцифровки (12.12 вечер, трасса golden-trace-1212_ok_today):
         // свежепрошитая ПЛИС игнорирует одиночные CW-стробы; каждую волну
         // поднимает ПОЛНАЯ пачка {рег уровня, рег7, рег5, строб A, строб B} +
         // ещё один строб A. Окно = 8192 отсчёта, ID приходит ПОСЛЕ данных
