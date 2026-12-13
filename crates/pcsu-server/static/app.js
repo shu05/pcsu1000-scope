@@ -23,7 +23,7 @@ let cfg = {vdiv1:2,vdiv2:2,time:9,ypos1:0,ypos2:0,coup1:1,coup2:1,trgon:false,tr
 let frame = null, frameAt = 0, streamFps = 0, statusAge = null;
 const fbuf = {ch1:new Uint8Array(NPTS), ch2:new Uint8Array(NPTS)};
 const ui = {
-  vis:[true,true], activeCh:0, shiftN:0, phosphor:false, divLabels:false,
+  vis:[true,true], activeCh:0, shiftN:0, phosphor:false, divLabels:true,
   cursorsOn:false, sel:null, drag:null,
   cur:{x1:TRIG_IDX-800, x2:TRIG_IDX+400, y1:190, y2:66},   // X — номер отсчёта, Y — counts
   meas:{vmax:0,vmin:0,vpp:0,vmean:0,vrms:0,freq:0,period:0,wpos:0,wneg:0,duty:0,rise:0,fall:0},
@@ -31,6 +31,12 @@ const ui = {
 };
 
 const $ = (id) => document.getElementById(id);
+// калибровка часовой шкалы по эталонной частоте (поле «Калибр.» в HORIZ):
+// множитель ui.fsc переживает перезагрузку страницы (localStorage)
+function setFsc(v){ if(!(v>0)||v<0.02||v>50)v=1; ui.fsc=v;
+  try{localStorage.setItem("pcsu_fsc",String(v));}catch(e){}
+  const el=$("ro-fsc"); if(el)el.textContent="×"+v.toFixed(3); }
+try{const v=parseFloat(localStorage.getItem("pcsu_fsc"));if(v>0)setFsc(v);}catch(e){}
 const cv = $("scope"), ctx = cv.getContext("2d");
 const W = cv.width, H = cv.height, DIVX = 10, DIVY = 8;
 const ppdX = W / DIVX, ppdY = H / DIVY;
@@ -155,7 +161,23 @@ function parseTime(str, divUnit, bareMult){   // «1.5ms»/«2div»/«400mV»; d
               div:divUnit, "\u0434\u0435\u043b":divUnit, v:1, "\u0432":1, mv:1e-3, "\u043c\u0432":1e-3}[u || (bareMult===1?"v":"s")];
   return v*mult;
 }
-function shiftFs(){ return frame ? frame.fs : 409600; }
+function shiftFs(){ return fsNom(); }
+// Единые «часы» экрана. Сервер шлёт в кадре НАСТОЯЩУЮ fs: на медленных
+// развёртках ПЛИС делает эквивалентную (растянутую) оцифровку с тактом
+// ≈122880/tdiv (измерено 12.12 на 5 кГц: P=501 отсчётов при 50ms/дел,
+// P=1237 при 20ms/дел), а когда задан эталон PCSU_CAL_FZ — fs = P·f_эталон
+// точно. Косметический закон tdiv/409.6 был втрое…втрисоты медленнее
+// истины: частотомер показывал 16 Гц вместо 5 кГц (претензия владельца).
+//  • fsNom  — геометрия и окно: реальная длительность кадра (10 делений =
+//    4096 отсчётов × dt_истина), поэтому трасса всегда заполняет экран;
+//  • fsTrue — подписи/измерения: fsNom × ui.fsc (ручная подстройка полем
+//    «Калибр. по эталону», если эталон серверу не задан).
+function fsNom(){
+  if(frame) return frame.fs;
+  if(cfg.time < ETS_FROM) return Math.min(122880 / TIME_S[cfg.time], 25.12e6);
+  return 1e9;   // ETS: паспортные 1 Гвыб/с
+}
+function fsTrue(){ return fsNom() * (ui.fsc || 1); }
 function refreshShiftUI(){          // ползунок/показометр/поле — всё в единицах времени
   const fs=shiftFs(), t=ui.shiftN/fs, lim=Math.max(3072, Math.round(NPTS*(1-1/ui.hz)));
   const limUs=Math.round(lim/fs*1e6);
@@ -193,7 +215,13 @@ function parseVoltsDiv(str){        // "120mV" | "0.5V" | "3div" | "150px"
   if(u==="px") return -v*effVPerDiv(ui.activeCh)/ppdY;       // пиксели → шкала со знаком вверх
   return v;
 }
-function effTPerDiv(){ return TIME_S[cfg.time] / ui.hz; }
+// Секунды на деление экрана = десятая доля ИСТИННОЙ длительности кадра
+// (4096/fs). Кнопка Time/Div выбирает скорость ПЛИС, но на медленных
+// развёртках эквивалентная развертка растягивает сигнал: окно кадра
+// ≈ tdiv/30, и настоящая цена клетки берётся из fs кадра (она калибруется
+// по эталону PCSU_CAL_FZ). Проверка владельца 12.12 ночь: между пиками
+// синуса должно выходить ровно 0.2 ms → 5 кГц.
+function effTPerDiv(){ return (NPTS / fsNom()) / DIVX / ui.hz; }
 // Position — ЭКРАННОЕ смещение в вольтах: ±5 делений текущей шкалы в любую
 // сторону, независимо от V/div и зума. Регистру прибора достаётся лишь
 // урезанная копия в counts (сам он данные не двигает — проверено).
@@ -255,13 +283,13 @@ function syncPosRegs(){ cfg.ypos1 = Math.max(-128, Math.min(127, Math.round(ui.p
   cfg.ypos2 = Math.max(-128, Math.min(127, Math.round(ui.posV[1] / voltsPerCount()))); }
 function effVPerDiv(ch){ return VDIV_MV[cfg["vdiv"+(ch+1)]] / 1000 / ui.vz[ch]; }
 function nToX(n){ // отсчёт → пиксель (центр = точка триггера минус сдвиг окна)
-  const t = (n - TRIG_IDX) / frame.fs - ui.shiftN / frame.fs;
+  const t = (n - TRIG_IDX) / fsNom() - ui.shiftN / fsNom();
   return W/2 + t / effTPerDiv() * ppdX;
 }
 function xToN(x){
   if(!frame) return TRIG_IDX;
-  const t = (x - W/2) / ppdX * effTPerDiv() + ui.shiftN / frame.fs;
-  return TRIG_IDX + t * frame.fs;
+  const t = (x - W/2) / ppdX * effTPerDiv() + ui.shiftN / fsNom();
+  return TRIG_IDX + t * fsNom();
 }
 // POS-регистр прибора на нашем образе данные НЕ сдвигает (замерено: gnd и
 // отсчёты при ypos ±100 не меняются ни на LSB) — POS у вендора экранный,
@@ -282,11 +310,15 @@ const grid = document.createElement("canvas"); grid.width=W; grid.height=H;
 const gridT = document.createElement("canvas"); gridT.width=W; gridT.height=H;
 function paintGrid(c, bg){
   if(bg){ c.fillStyle = "#05070a"; c.fillRect(0,0,W,H); }
-  c.strokeStyle = "#182029"; c.lineWidth = 1;
+  // второстепенные линии — заметно темнее основных (просьба владельца 12.12);
+  // в прежней версии вертикальный цикл НЕ сбрасывал цвет на «минорный» после
+  // каждой жирной линии, и вся сетка от середины экрана рисовалась ярким
+  // цветом делений («второстепенные слишком яркие»)
+  c.strokeStyle = "#10161d"; c.lineWidth = 1;
   for(let i=0;i<=DIVX*5;i++){ const x=Math.round(i*ppdX/5)+.5; c.beginPath();
-    c.moveTo(x,0); c.lineTo(x,H); if(i%5===0)c.strokeStyle="#232e3a",c.lineWidth=1;else c.lineWidth=1; c.stroke(); }
+    c.moveTo(x,0); c.lineTo(x,H); if(i%5===0)c.strokeStyle="#232e3a",c.lineWidth=1;else c.strokeStyle="#10161d"; c.stroke(); }
   for(let j=0;j<=DIVY*5;j++){ const y=Math.round(j*ppdY/5)+.5; c.beginPath();
-    c.moveTo(0,y); c.lineTo(W,y); if(j%5===0)c.strokeStyle="#232e3a";else c.strokeStyle="#182029"; c.stroke(); }
+    c.moveTo(0,y); c.lineTo(W,y); if(j%5===0)c.strokeStyle="#232e3a";else c.strokeStyle="#10161d"; c.stroke(); }
   c.globalAlpha = bg?1:0.45;
   c.strokeStyle = "#31404f"; c.lineWidth = 1.2;
   c.beginPath(); c.moveTo(W/2+.5,0); c.lineTo(W/2+.5,H); c.stroke();
@@ -348,7 +380,7 @@ function measure(counts, fs, trigLevel){
 
 function recomputeMeasurements(){
   const counts = ui.activeCh===0 ? fbuf.ch1 : fbuf.ch2;
-  const raw = measure(counts, frame.fs, cfg.trglevel);
+  const raw = measure(counts, fsTrue(), cfg.trglevel);
   const k = (c)=> (c - frame.gnd) * frame.fsmv / 256 / 1000; // counts → вольты
   ui.mvals = { ...raw,
     vmaxV:k(raw.vmax), vminV:k(raw.vmin), vppV:k(raw.vpp), vmeanV:k(raw.vmean),
@@ -387,53 +419,25 @@ function paintChipValues(){
 
 // ---------- отрисовка кадра ----------
 function drawTrace(chIdx){
+  // «графики рисуй соединяя все точки. сейчас разрывы» (владелец, 13.12):
+  // раньше при spp>=1.2 трасса собиралась вертикальными штрихами min-max по
+  // столбцам пикселей — на пологих участках штрихи рассыпались в пунктир.
+  // Теперь ВСЕГДА одна непрерывная полилиния через каждый отсчёт кадра;
+  // колонки min-max больше не нужны: крутые фронты и так соединяются
+  // длинными вертикальными звеньями между соседними точками.
   const counts = chIdx===0 ? fbuf.ch1 : fbuf.ch2;
   ctx.strokeStyle = chIdx===0 ? COL.ch1 : COL.ch2;
   ctx.shadowColor = ctx.strokeStyle; ctx.shadowBlur = 8; ctx.lineWidth = 1.6;
-  // на быстрых развёртках lo==hi (отсчётов меньше пикселей) → нулевые отрезки;
-  // без round-концов canvas их не рисует вовсе
-  ctx.lineCap = "round";
-  ctx.beginPath();
+  ctx.lineCap = "round"; ctx.lineJoin = "round";
   let nStart = Math.max(0, Math.floor(xToN(0)));
   let nEnd = Math.min(NPTS-1, Math.ceil(xToN(W)));
   if(nEnd <= nStart) { ctx.shadowBlur=0; return; }
-  // Когда на экран приходится меньше ~1.2 отсчёта на пиксель (зум крупнее
-  // разрешения оцифровки), колоночный min-max рассыпается штрихами: плоские
-  // куски на одном шаге АЦП + редкие вертикальные прыжки. Классический
-  // осциллограф так не рисует — при таком зуме соединяем сами отсчёты
-  // непрерывной полилинией по субпиксельным X. Штрихов не будет никогда.
-  const spp = (nEnd - nStart + 1) / (W + 1);   // отсчётов на пиксель
-  if(spp < 1.2){
-    const n0 = xToN(0), nW = xToN(W), k = W / Math.max(1e-9, nW - n0);
-    ctx.beginPath();
-    for(let j=nStart; j<=nEnd; j++){
-      const px = (j - n0) * k;
-      const y = Math.max(-4, Math.min(H+4, countsToY(counts[j], chIdx)));
-      if(j===nStart) ctx.moveTo(px+.5, y); else ctx.lineTo(px+.5, y);
-    }
-    ctx.stroke(); ctx.shadowBlur = 0;
-    const yg0 = countsToY(frame.gnd, chIdx);
-    if(yg0>-2&&yg0<H+2){ ctx.fillStyle=ctx.strokeStyle; ctx.font="10px monospace";
-      ctx.fillText("⏚", 2, Math.max(10,Math.min(H-2,yg0-3))); }
-    return;
-  }
-  let i = nStart, prevMin=null, prevMax=null;
-  for(let px=0; px<=W; px++){
-    const nx = xToN(px);
-    let lo=255, hi=0, any=false;
-    const stop = Math.min(NPTS-1, Math.floor(nx));
-    while(i<=stop){ const c=counts[i]; if(c<lo)lo=c; if(c>hi)hi=c; i++; any=true; }
-    if(!any){
-      // недобор в пределах записи (развёртка быстрее отсчётов) — берём
-      // ближайший; а если nx вообще вне записи 0..4095 (на медленной
-      // развёртке экран шире кадра), рисуем пустоту, а не выдуманный уровень
-      if(nx < nStart-1 || nx > nEnd+1) continue;
-      const c=counts[Math.max(0,Math.min(NPTS-1,Math.round(nx)))]; lo=hi=c; }
-    const yLo = Math.max(-4, Math.min(H+4, countsToY(hi, chIdx)));  // hi counts = выше на экране
-    const yHi = Math.max(-4, Math.min(H+4, countsToY(lo, chIdx)));
-    if(prevMin!==null && Math.abs(px-prevMin)<ppdX*2){ /* разрывов нет */ }
-    ctx.moveTo(px+.5, yLo); ctx.lineTo(px+.5, yHi);
-    prevMin=px; prevMax=yHi;
+  const n0 = xToN(0), nW = xToN(W), k = W / Math.max(1e-9, nW - n0);
+  ctx.beginPath();
+  for(let j=nStart; j<=nEnd; j++){
+    const px = (j - n0) * k;
+    const y = Math.max(-4, Math.min(H+4, countsToY(counts[j], chIdx)));
+    if(j===nStart) ctx.moveTo(px+.5, y); else ctx.lineTo(px+.5, y);
   }
   ctx.stroke(); ctx.shadowBlur = 0;
   // маркер GND канала у левого края
@@ -458,10 +462,11 @@ function drawTrigMarker(){
 
 function drawCornerReadouts(){
   ctx.font="11px monospace"; ctx.fillStyle="#8b949e";
-  const tl = TIME_LABELS[cfg.time] + (cfg.time>=ETS_FROM?" (не реализ.)":"");
-  const zoomT = ui.hz>1 ? "  (÷"+ui.hz+" → "+fmtS(effTPerDiv())+"/div)" : "";
+  const tl = TIME_LABELS[cfg.time] + (cfg.time>=ETS_FROM?" ETS":"")
+    + "  →  " + fmtS(effTPerDiv()) + "/дел";   // кнопка + ДЕЙСТВИТЕЛЬНАЯ цена клетки
+  const zoomT = ui.hz>1 ? "  (зум ÷"+ui.hz+")" : "";
   ctx.fillText("TIME/DIV " + tl + zoomT + "   shift "+ui.shiftN, 8, 14);
-  ctx.textAlign="right"; ctx.fillText("fs " + (frame?fmtHz(frame.fs):"—"), W-8, 14); ctx.textAlign="left";
+  ctx.textAlign="right"; ctx.fillText("fs " + (frame?fmtHz(fsTrue()):"—"), W-8, 14); ctx.textAlign="left";
   const zt=ch=>ui.vz[ch]>1?(" ×"+ui.vz[ch]+" → "+fmtV(effVPerDiv(ch))+"/div"):"";
   ctx.fillStyle=COL.ch1; ctx.fillText("CH1 "+VDIV_LABELS[cfg.vdiv1]+"/div "+COUP_LABELS[cfg.coup1]+zt(0), 8, H-6);
   ctx.fillStyle=COL.ch2; ctx.textAlign="right";
@@ -512,7 +517,7 @@ function drawMeasMarkers(){
 // sa — бины/дБ, spectro — только горизонтальные курсоры частоты
 function xCurToPx(n){
   if(ui.mode==="scope") return nToX(n);
-  if(ui.mode==="sa") return fToX(n*frame.fs/NPTS);
+  if(ui.mode==="sa") return fToX(n*fsTrue()/NPTS);
   return -9999;
 }
 function yCurToPx(v){
@@ -522,7 +527,7 @@ function yCurToPx(v){
 }
 function pxToCurX(x){
   if(ui.mode==="scope") return Math.round(xToN(x));
-  return Math.max(1,Math.min(NPTS/2-1, Math.round(xToF(x)*NPTS/frame.fs)));
+  return Math.max(1,Math.min(NPTS/2-1, Math.round(xToF(x)*NPTS/fsTrue())));
 }
 function pxToCurY(y){
   // scope: линейка ходит по всему экрану, а не только по counts 0..255 —
@@ -562,7 +567,7 @@ function drawDivLabels(){
   ctx.fillStyle="#6c7f92";
   for(let i=0;i<=DIVX;i++){
     const x=i*ppdX; if(x<0||x>W) continue;
-    const t=(xToN(x)-TRIG_IDX)/frame.fs;
+    const t=(xToN(x)-TRIG_IDX)/fsTrue();
     let tx=x+3; if(tx>W-46) tx=W-46;
     ctx.fillText(fmtS(t),tx,H-16);
   }
@@ -594,7 +599,7 @@ function drawCursors(){
   ctx.font="11px monospace";
   let readout="";
   if(ui.mode==="scope"){
-    const t1=(c.x1-TRIG_IDX)/frame.fs, t2=(c.x2-TRIG_IDX)/frame.fs;
+    const t1=(c.x1-TRIG_IDX)/fsTrue(), t2=(c.x2-TRIG_IDX)/fsTrue();
     ctx.fillStyle=COL.cur;
     if(x1>-2&&x1<W+2) ctx.fillText("X1 "+fmtS(t1), Math.min(W-70,x1+4), H-34);
     if(x2>-2&&x2<W+2) ctx.fillText("X2 "+fmtS(t2), Math.min(W-70,x2+4), H-22);
@@ -612,8 +617,8 @@ function drawCursors(){
     ctx.fillText("Y2 "+fmtV(vy2)+"   ΔV="+fmtV(dvV), W-260, y2+12<H-4?y2+12:y2-4);
     readout = "Δt "+fmtS(dt)+" | f "+fmtHz(inv)+" | ΔV "+fmtV(dvV);
   } else {
-    const f1 = ui.mode==="sa" ? c.x1*frame.fs/NPTS : c.y1;   // в spectro курсоры частоты — горизонтальные
-    const f2 = ui.mode==="sa" ? c.x2*frame.fs/NPTS : c.y2;
+    const f1 = ui.mode==="sa" ? c.x1*fsTrue()/NPTS : c.y1;   // в spectro курсоры частоты — горизонтальные
+    const f2 = ui.mode==="sa" ? c.x2*fsTrue()/NPTS : c.y2;
     const df=Math.abs(f2-f1);
     ctx.fillStyle=COL.cur;
     if(x1>-2&&x1<W+2) ctx.fillText("X1 "+fmtHz(f1), Math.min(W-90,x1+4), H-34);
@@ -726,8 +731,8 @@ function specOf(chIdx){                          // спектр канала в
 }
 const reA=new Float64Array(NPTS), imA=new Float64Array(NPTS);
 // --- оси ---
-function fMax(){ return frame.fs/2; }
-function fMinLog(){ return Math.max(1, frame.fs/NPTS); }
+function fMax(){ return fsTrue()/2; }
+function fMinLog(){ return Math.max(1, fsTrue()/NPTS); }
 function fToX(f){
   if(!sa.logX) return f/fMax()*W;
   const a=Math.log10(fMinLog()), b=Math.log10(fMax());
@@ -753,14 +758,14 @@ function dbToY(d){ return (sa.ref-d)/dbDiv()*ppdY; }
 function yToDb(y){ return sa.ref - y/ppdY*dbDiv(); }
 function specColMax(sp,px){                      // максимум дБ в столбце пикселей
   const f0=xToF(px-0.5), f1=xToF(px+0.5);
-  let k0=Math.max(1,Math.floor(f0*NPTS/frame.fs));
-  let k1=Math.min(NPTS/2-1,Math.ceil(f1*NPTS/frame.fs));
+  let k0=Math.max(1,Math.floor(f0*NPTS/fsTrue()));
+  let k1=Math.min(NPTS/2-1,Math.ceil(f1*NPTS/fsTrue()));
   if(k1<k0) k1=k0;
   let mx=-160; for(let k=k0;k<=k1;k++){ const v=sp[k]; if(v>mx)mx=v; }
   return mx;
 }
 function specAtF(sp,f){
-  let k=Math.round(f*NPTS/frame.fs);
+  let k=Math.round(f*NPTS/fsTrue());
   k=Math.max(1,Math.min(NPTS/2-1,k));
   return sp[k];
 }
@@ -776,7 +781,7 @@ function drawSA(){
       const db=specColMax(sp,px);
       const y=Math.max(1,Math.min(H-1,dbToY(db)));
       if(px===0) ctx.moveTo(.5,y); else ctx.lineTo(px+.5,y);
-      if(ch===ui.activeCh && db>peak.db) peak={db,k:Math.max(2,Math.round(xToF(px)*NPTS/frame.fs))};
+      if(ch===ui.activeCh && db>peak.db) peak={db,k:Math.max(2,Math.round(xToF(px)*NPTS/fsTrue()))};
     }
     ctx.stroke(); ctx.shadowBlur=0;
   }
@@ -789,7 +794,7 @@ function drawSA(){
     for(let p=a;p<=b;p++){ const x=fToX(Math.pow(10,p)); if(x>16&&x<W-16) ctx.fillText(fmtHz(Math.pow(10,p)), x, H-20); } }
   ctx.textAlign="left";
   if(sa.peak && peak.db > sa.ref-DIVY*dbDiv()+2){
-    const f=peak.k*frame.fs/NPTS, x=fToX(f);
+    const f=peak.k*fsTrue()/NPTS, x=fToX(f);
     ctx.save(); ctx.setLineDash([5,4]); ctx.strokeStyle=COL.trig; ctx.lineWidth=1;
     ctx.beginPath(); ctx.moveTo(x+.5,0); ctx.lineTo(x+.5,H); ctx.stroke(); ctx.restore();
     ctx.fillStyle=COL.trig; ctx.font="11px monospace";
@@ -842,9 +847,9 @@ function drawSpectro(){
 function drawSACorner(mode){
   ctx.font="11px monospace"; ctx.fillStyle="#8b949e";
   if(mode==="sa")
-    ctx.fillText("SA  RES "+fmtHz(frame.fs/NPTS)+"  SPAN "+fmtHz(fMax())+"  win "+SA_WINS[sa.winIdx]+(sa.logX?"  LOG":"  LIN"), 8, 14);
+    ctx.fillText("SA  RES "+fmtHz(fsTrue()/NPTS)+"  SPAN "+fmtHz(fMax())+"  win "+SA_WINS[sa.winIdx]+(sa.logX?"  LOG":"  LIN"), 8, 14);
   else
-    ctx.fillText("SPECTRO  Δf "+fmtHz(frame.fs/NPTS)+"  t/div ≈ "+fmtS((W/DIVX)/(streamFps||14))+(sa.logX?"  LOG":"  LIN"), 8, 14);
+    ctx.fillText("SPECTRO  Δf "+fmtHz(fsTrue()/NPTS)+"  t/div ≈ "+fmtS((W/DIVX)/(streamFps||14))+(sa.logX?"  LOG":"  LIN"), 8, 14);
   ctx.textAlign="right"; ctx.fillText("REF "+fmtDb(sa.ref)+"  "+dbDiv()+" dB/div", W-8, 14); ctx.textAlign="left";
   ctx.fillStyle=COL.ch1; ctx.fillText("CH1 "+VDIV_LABELS[cfg.vdiv1], 8, H-6);
   ctx.fillStyle=COL.ch2; ctx.textAlign="right"; ctx.fillText("CH2 "+VDIV_LABELS[cfg.vdiv2], W-8, H-6); ctx.textAlign="left";
@@ -907,7 +912,7 @@ function render(){
   // троттлинг рендера не нужен — rAF сам по ~60fps; измерения раз в 3 кадра
   if(frame){
     const age = performance.now() - frameAt;
-    $("st-fs").textContent = fmtHz(frame.fs);
+    $("st-fs").textContent = fmtHz(fsTrue());
     $("st-fs-mv").textContent = (frame.fsmv/1000).toFixed(3)+" V";
     $("st-gnd").textContent = String(frame.gnd);
     if(!$("st-age") || document.activeElement!==$("st-age")) {} // (возраст из статуса сервера)
@@ -945,7 +950,7 @@ function seg(elId, labels, field, opts={}){
   const el = $(elId); el.innerHTML="";
   labels.forEach((lab,i)=>{
     const b=document.createElement("button"); b.textContent=lab;
-    if(opts.etsFrom && i>=opts.etsFrom){ b.classList.add("ets"); b.title="ETS 1 GS/s — не реализовано (первая версия)"; }
+    if(opts.etsFrom && i>=opts.etsFrom){ b.title="ETS 1 GS/s — эквивалентная выборка, кадр из 16 волн по 512 Б (трасса вендора)"; }
     b.dataset.i=i;
     b.onclick=()=>{ patchCfg({[field]: i}); };
     el.appendChild(b);
@@ -986,6 +991,19 @@ function wirePanel(){
   seg("vdiv0", VDIV_LABELS, "vdiv1"); seg("vdiv1", VDIV_LABELS, "vdiv2");
   seg("coup0", COUP_LABELS, "coup1"); seg("coup1", COUP_LABELS, "coup2");
   seg("time", TIME_LABELS, "time", {etsFrom:ETS_FROM});
+  // калибровка шкалы времени по эталону: вводим известную частоту сигнала
+  // на входе — поправка = f_эталон / f_измеренная, дальше все линейки,
+  // курсоры и частотомер показывают настоящие время и частоту
+  const frefApply=()=>{
+    const f=parseFloat(($("in-fref").value||"").replace(",",".").replace(/\s+/g,""));
+    const fm=ui.mvals?ui.mvals.freq:NaN;
+    if(!(f>0)){ $("ro-fsc").textContent="введите Гц"; return; }
+    if(!(fm>0)){ $("ro-fsc").textContent="нет сигнала"; return; }
+    setFsc(f/fm); $("in-fref").value=String(f);
+  };
+  $("btn-fref").onclick=frefApply;
+  $("in-fref").onchange=frefApply;
+  $("btn-fref0").onclick=()=>setFsc(1);
   seg("trgsrc", SRC_LABELS, "trgsrc"); seg("trgedge", EDGE_LABELS, "trgedge");
   // Position: пока держим — только рисуем; в прибор уходит одно финальное
   // значение в момент отпускания (input→change у слайдера, mouseup у трассы).
@@ -1104,7 +1122,7 @@ function doAuto(fitOnly){
     let mn=255,mx=0; for(const c of counts){if(c<mn)mn=c;if(c>mx)mx=c;}
     patch[ch===0?"vdiv1":"vdiv2"] = fitVdivIdx(mx-mn);
   }
-  const f = (ui.activeCh===0?measure(fbuf.ch1,frame.fs,cfg.trglevel):measure(fbuf.ch2,frame.fs,cfg.trglevel));
+  const f = (ui.activeCh===0?measure(fbuf.ch1,fsTrue(),cfg.trglevel):measure(fbuf.ch2,fsTrue(),cfg.trglevel));
   if(isFinite(f.freq)&&f.freq>0){
     const target = 0.3/f.freq; // ~3 периода на 10 делений
     let bi=cfg.time, bd=Infinity;
@@ -1181,7 +1199,7 @@ window.addEventListener("mousemove", ev=>{
     const p=canvasPos(ev);
     const dx=p.x-ui.pan.x, dy=p.y-ui.pan.y;
     ui.pan=p;
-    const sppx=effTPerDiv()*frame.fs/ppdX;         // отсчётов на пиксель
+    const sppx=effTPerDiv()*fsNom()/ppdX;         // отсчётов на пиксель
     const lim=+$("rng-shift").max;
     ui.shiftN=Math.max(-lim, Math.min(lim, Math.round(ui.shiftN - dx*sppx)));
     refreshShiftUI();
@@ -1206,12 +1224,60 @@ window.addEventListener("mouseup", ()=>{
   if(ui.pan && ui.panMoved) posSave();             // одно значение в последний момент
   ui.drag=null; ui.pan=null; ui.panMoved=false; cv.style.cursor="";
 });
+// Прилипание X-курсоров к ЧИСТЫМ особенностям сигнала: пересечениям середины
+// размаха (они крутые — шум их не сдвигает) и глобальным впадине/вершине
+// кадра (с параболическим уточнением; у края кадра не предлагаются).
+// Локальные шумы-бугорки игнорируем принципиально — иначе курсор липнет к
+// дроби. Окно прилипания широкое (±250 отсчётов): поставил курсор «куда-то
+// рядом» сfeatures — и попал ровно в особенность. Проверка владельца 12.12:
+// на полупериоде 5 кГц 1/Δt должен показывать ~10 кГц.
+function snapFeat(n){
+  if(!fbuf) return n;
+  const ch = ui.activeCh===0 ? fbuf.ch1 : fbuf.ch2;
+  if(!ch || !ch.length) return n;
+  let mn=255,mx=0;
+  for(const v of ch){ if(v<mn)mn=v; if(v>mx)mx=v; }
+  if(mx-mn<8) return n;                       // нет сигнала — не к чему липнуть
+  const mid=(mn+mx)/2, amp=mx-mn, cand=[];
+  // сглаженный профиль: шум ±2 counts не должен рождать ложные вершины
+  const sm=new Float64Array(ch.length);         // скользящее среднее по 9
+  { let acc=0;
+    for(let i=0;i<ch.length;i++){
+      acc += ch[Math.min(ch.length-1,i+4)] - (i>=9 ? ch[i-5] : ch[0]);
+      sm[i] = acc/9;                             // сдвинутое на 4 — пик тот же
+    } }
+  const ref=(i,isMax)=>{                        // парабола по сглаженному
+    if(i<4||i>ch.length-5) return null;
+    const a=sm[i-1],b=sm[i],c=sm[i+1];
+    if(isMax ? !(b>a&&b>=c) : !(b<a&&b<=c)) return null;
+    const den=a-2*b+c; let d=den!==0?0.5*(a-c)/den:0;
+    return i+Math.max(-1,Math.min(1,d));
+  };
+  // вершины/впадины каждой волны: экстремум сглаженного с перевесом над окном
+  const WIN=Math.max(40, Math.round(ch.length/60));
+  for(let i=WIN;i<ch.length-WIN;i++){
+    const b=sm[i];
+    if(b>=sm[i-1]&&b>=sm[i+1]){                 // кандидат-вершина
+      let lo=b; for(let k=i-WIN;k<=i+WIN;k+=2) if(sm[k]<lo) lo=sm[k];
+      if(b-lo>0.35*amp){ const r=ref(i,true); if(r!==null) cand.push(r); }
+    } else if(b<=sm[i-1]&&b<=sm[i+1]){
+      let hi=b; for(let k=i-WIN;k<=i+WIN;k+=2) if(sm[k]>hi) hi=sm[k];
+      if(hi-b>0.35*amp){ const r=ref(i,false); if(r!==null) cand.push(r); }
+    }
+  }
+  for(let j=1;j<ch.length;j++){                 // пересечения середины размаха
+    if((ch[j-1]-mid)*(ch[j]-mid)<0) cand.push(j-1+(mid-ch[j-1])/(ch[j]-ch[j-1]));
+  }
+  let best=null, bd=251;
+  for(const q of cand){ const dist=Math.abs(q-n); if(dist<bd){bd=dist;best=q;} }
+  return best===null ? n : best;
+}
 function moveCursorTo(id,p){
   if(!id||!frame) return;
   const c=ui.cur;
   if(id[0]==="x"){ if(ui.mode==="spectro") return;   // в spectro x-курсоры неприменимы
     const v=pxToCurX(p.x);
-    c[id]= ui.mode==="scope" ? v : Math.max(1,Math.min(NPTS/2-1,v)); }
+    c[id]= ui.mode==="scope" ? snapFeat(v) : Math.max(1,Math.min(NPTS/2-1,v)); }
   else c[id]=pxToCurY(p.y);
 }
 
@@ -1250,7 +1316,7 @@ document.addEventListener("keydown", ev=>{
       } else if(ui.mode==="sa"){                      // шаги по дБ
         c[ui.sel]=+(c[ui.sel]+dir*(ev.shiftKey?5:1)).toFixed(1);
       } else {                                        // spectro: шаг по бину частоты
-        c[ui.sel]=Math.max(0,Math.round(c[ui.sel]+dir*(frame?frame.fs/NPTS:1)*(ev.shiftKey?10:1)));
+        c[ui.sel]=Math.max(0,Math.round(c[ui.sel]+dir*(frame?fsNom()/NPTS:1)*(ev.shiftKey?10:1)));
       }
       return;
     }
@@ -1279,12 +1345,12 @@ function fname(ext){ return "pcsu-"+ui.mode+"-"+stamp()+"."+ext; }
 function shotMeta(){
   const m={ ts:new Date().toISOString(), mode:ui.mode,
     time_div_s:tPerDiv(), hzoom:ui.hz, eff_time_div_s:effTPerDiv(),
-    shift_s:frame? ui.shiftN/frame.fs : 0, grid_div_x:DIVX, grid_div_y:DIVY,
+    shift_s:frame? ui.shiftN/fsTrue() : 0, grid_div_x:DIVX, grid_div_y:DIVY,
     vdiv_v:[VDIV_MV[cfg.vdiv1]/1000, VDIV_MV[cfg.vdiv2]/1000], vzoom:ui.vz.slice(),
     eff_vdiv_v:[effVPerDiv(0), effVPerDiv(1)], pos_v:ui.posV.slice(), pan_px:ui.vPanPx.slice(),
     trig:{on:cfg.trgon, src:["Ch1","Ch2","Ext"][cfg.trgsrc]||String(cfg.trgsrc), edge:cfg.trgedge?"rising":"falling", level_counts:cfg.trglevel},
     sa:{ref_dbuV:sa.ref, db_per_div:dbDiv(), window:SA_WINS[sa.winIdx], logx:sa.logX, unit:sa.unit?"dBFS":"dBuV", avg_pct:sa.avgPct},
-    cursors:ui.cursorsOn?{dt_s:Math.abs(xToN(ui.cur.x2)-xToN(ui.cur.x1))/ (frame?frame.fs:1),
+    cursors:ui.cursorsOn?{dt_s:Math.abs(xToN(ui.cur.x2)-xToN(ui.cur.x1))/ fsTrue(),
       dv_v:Math.abs(yToCounts(ui.cur.y1,ui.activeCh)-yToCounts(ui.cur.y2,ui.activeCh))*voltsPerCount()}:null,
     measures:ui.mvals||null };
   if(frame) m.frame={fs_hz:frame.fs, full_scale_mv:frame.fsmv, gnd_counts:frame.gnd, seq:frame.seq};

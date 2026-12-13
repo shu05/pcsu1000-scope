@@ -59,6 +59,11 @@ async fn handle(mut socket: WebSocket, app: App) {
 /// предыдущего, без пауз и без привязки к HTTP) и кладёт в слот + broadcast.
 pub async fn acquisition_loop(app: Arc<Shared>) {
     use pcsu_core::device::RunState;
+    // сторож залипания: если в Running кадры не идут дольше порога — сами дёргаем
+    // recover (тот же путь, что POST /api/recover). На Win7 поток осыпается
+    // заметно чаще, чем на Linux, и без автолечения экран «превращается в мусор».
+    const STALL_MS: u128 = 5_000;
+    let recovering = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     loop {
         if app.is_offline() {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -71,8 +76,12 @@ pub async fn acquisition_loop(app: Arc<Shared>) {
             }
             RunState::Running | RunState::Single => {
                 let dev = app.dev.clone().unwrap();
-                // 8 с: на 100 ms/div запись ~1 с, потолок capture_once до 3 с
-                match dev.read_frame(std::time::Duration::from_secs(40)).await {
+                // 8 с: две волны с запасом (на 100 ms/div волна до ~2,8 с).
+                // Больше нельзя: capture_once держит замок прибора, а под
+                // ним копятся кнопки; при молчании ПЛИс 8 с — отдавать замок
+                // сторожу-рекаверу (замер 13.12: 42 с молчаливого перебора
+                // вешали всю панель).
+                match dev.read_frame(std::time::Duration::from_secs(8)).await {
                     Ok(mut frame) => {
                         frame.seq = app.stats.lock().unwrap().record();
                         let frame = Arc::new(frame);
@@ -82,9 +91,49 @@ pub async fn acquisition_loop(app: Arc<Shared>) {
                             *app.state.lock().unwrap() = RunState::Stopped;
                         }
                     }
-                    Err(_) => {
+                    Err(e) => {
                         // Stop/таймаут — пауза и пересмотр состояния
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        pcsu_core::ftdi::note(format_args!(
+                            "поток: read_frame -> {} (перекур 50 мс)",
+                            e.reason()
+                        ));
+                        // после пустых переборов уступаем дорогу командам и
+                        // сторожу: без паузы read_frame толкается за замок
+                        // каждую миллисекунду и не даёт пролезть recover
+                        let pause = if e.reason().contains("не подняла") { 400 } else { 50 };
+                        tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+                    }
+                }
+                if !recovering.load(std::sync::atomic::Ordering::Relaxed)
+                    && matches!(app.state_now(), RunState::Running | RunState::Single)
+                {
+                    let age_ms = {
+                        let s = app.stats.lock().unwrap();
+                        // никогда не было кадров — не дёргаем recover: лестница
+                        // внутри read_frame сама лечит «прибор молчит с нуля»
+                        s.last_frame_at
+                            .map(|t| t.elapsed().as_millis())
+                            .unwrap_or(0)
+                    };
+                    if age_ms > STALL_MS {
+                        recovering.store(true, std::sync::atomic::Ordering::Relaxed);
+                        pcsu_core::ftdi::note(format_args!(
+                            "watchdog: кадры молчат {age_ms} мс в running — авто-recover"
+                        ));
+                        let app2 = Arc::clone(&app);
+                        let rec = Arc::clone(&recovering);
+                        tokio::spawn(async move {
+                            let dev = app2.dev.clone().unwrap();
+                            match dev.recover().await {
+                                Ok(()) => {
+                                    *app2.state.lock().unwrap() = RunState::Running;
+                                    app2.wake.notify_waiters();
+                                    pcsu_core::ftdi::note("watchdog: авто-recover завершился");
+                                }
+                                Err(e) => pcsu_core::ftdi::note(format_args!("watchdog: авто-recover не смог: {}", e.reason())),
+                            }
+                            rec.store(false, std::sync::atomic::Ordering::Relaxed);
+                        });
                     }
                 }
             }

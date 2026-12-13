@@ -175,7 +175,8 @@ async fn call_tool(app: &App, name: &str, args: &Value) -> Result<Value, String>
             let cur = app.settings_now();
             let mut next = api::merge(&cur, &patch);
             next.validate();
-    next.clamp_realtime();
+    // 13.12: ETS (15..=18) больше не откатывается на 2 мкс/дел — драйвер
+    // умеет настоящий ETS-цикл по трассе вендора.
             // тот же коалесинг, что и у REST: слияние + отложенная единственная
             // запись; быстрые подряд configure-вызовы не затыкают захват
             *app.settings.lock().unwrap() = next.clone();

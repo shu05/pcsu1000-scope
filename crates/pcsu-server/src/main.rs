@@ -113,20 +113,24 @@ async fn serve(
     browser: bool,
     firmware: Option<String>,
 ) -> anyhow::Result<()> {
+    // журнал — отдельной нитью: запись в перенаправленный stderr не должна
+    // блокировать рабочие нити tokio (SMB-чтение out.log занимает файл)
+    pcsu_core::ftdi::spawn_log_writer();
+
     if let Some(fw) = &firmware {
         // драйвер подхватит при каждом открытии: после перетыка USB FPGA без
         // образа, загрузка обязательна всегда; env лишь переопределяет путь
         // к готовому .cw (по умолчанию образ генерится из встроенного st_m.bit)
         std::env::set_var("PCSU_FIRMWARE_CW", fw);
-        eprintln!(
+        pcsu_core::ftdi::note(format_args!(
             "pcsu: --firmware {fw}: CONVERTED-образ будет загружен при каждом \
              открытии прибора (путь переопределён)"
-        );
+        ));
     }
     let (dev, offline_error) = open_device_soft(sim);
     let mut shared = Shared::new(dev, offline_error.clone());
     if let Some(err) = &offline_error {
-        eprintln!("pcsu: прибор не открыт ({err}) — сервер работает в offline-режиме");
+        pcsu_core::ftdi::note(format_args!("pcsu: прибор не открыт ({err}) — сервер работает в offline-режиме"));
     }
     shared.fetch_info().await;
 
@@ -143,7 +147,7 @@ async fn serve(
             match TcpListener::bind((plan.host.as_str(), p)).await {
                 Ok(l) => {
                     if p != plan.port {
-                        println!("порт {} занят, работаю на {}", plan.port, p);
+                        pcsu_core::ftdi::note(format_args!("порт {} занят, работаю на {}", plan.port, p));
                     }
                     bound = Some(l);
                     break;
@@ -223,17 +227,17 @@ async fn serve(
                     let _ = dev.stop().await;
                     match dev.apply_settings(want.clone()).await {
                         Ok(applied) => { *applier.cfg_applied.lock().unwrap() = Some(applied); }
-                        Err(e) => eprintln!("pcsu: применение настроек не прошло: {}", e.reason()),
+                        Err(e) => pcsu_core::ftdi::note(format_args!("pcsu: применение настроек не прошло: {}", e.reason())),
                     }
                     if let Err(e) = dev.run().await {
-                        eprintln!("pcsu: автозапуск после применения не прошёл: {}", e.reason());
+                        pcsu_core::ftdi::note(format_args!("pcsu: автозапуск после применения не прошёл: {}", e.reason()));
                     }
                     *applier.cfg_last_apply.lock().unwrap() = std::time::Instant::now();
                     continue;
                 }
                 match dev.apply_settings(want).await {
                     Ok(applied) => { *applier.cfg_applied.lock().unwrap() = Some(applied); }
-                    Err(e) => eprintln!("pcsu: применение настроек не прошло: {}", e.reason()),
+                    Err(e) => pcsu_core::ftdi::note(format_args!("pcsu: применение настроек не прошло: {}", e.reason())),
                 }
                 *applier.cfg_last_apply.lock().unwrap() = std::time::Instant::now();
             }
@@ -244,8 +248,43 @@ async fn serve(
     // непрерывный читатель кадров: без пауз, без привязки к HTTP
     tokio::spawn(ws::acquisition_loop(app.clone()));
 
+    // Сторож общего зависания: таск-хартбит внутри рантайма; отдельная нить
+    // смотрит за ним. Молчит 90 с — значит исполнителем завязано всё (случалось
+    // на Win7: процесс жив, а HTTP молчит минуту и более), убиваем себя,
+    // а обёртка run.cmd поднимает заново.
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let hb = std::sync::Arc::new(AtomicU64::new(0));
+        let hb2 = std::sync::Arc::clone(&hb);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                hb2.store(now, Ordering::Relaxed);
+            }
+        });
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let last = hb.load(Ordering::Relaxed);
+            if last != 0 && now.saturating_sub(last) > 90_000 {
+                pcsu_core::ftdi::note(format_args!(
+                    "pcsu: watchdog: рантайм молчит {} мс — аварийный перезапуск",
+                    now - last
+                ));
+                std::process::exit(3);
+            }
+        });
+    }
+
     let url = format!("http://localhost:{actual_port}/");
-    println!("pcsu: веб-интерфейс на http://{}:{actual_port}/ (LAN)", plan.host);
+    pcsu_core::ftdi::note(format_args!("pcsu: веб-интерфейс на http://{}:{actual_port}/ (LAN)", plan.host));
     if (browser || cfg!(windows)) && !no_browser {
         let _ = open::that(&url);
     }
@@ -253,11 +292,19 @@ async fn serve(
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
     };
-    axum::serve(listener, router)
+    let served = axum::serve(listener, router)
         .with_graceful_shutdown(shutdown)
-        .await
-        .context("сервер остановлен ошибкой")?;
-    Ok(())
+        .await;
+    if let Err(e) = served {
+        eprintln!("pcsu: сервер остановлен ошибкой: {e}");
+    }
+    // Выход ЖЁСТКО и сразу. Обычный return уходит через Drop рантайма tokio,
+    // который ждёт завершения spawn_blocking-задач прибора; висящий FT_Read/
+    // лестница реабилитации не даёт дождаться — процесс превращается в зомби:
+    // слушатель уже закрыт, порт свободен, а кадры в лог всё ещё идут. На
+    // papa2 именно так и «висела» страница (CTRL_CLOSE от обёртки задачи
+    // гасит HTTP, Drop не отпускает USB). process::exit рвёт всё без Drop.
+    std::process::exit(0);
 }
 
 async fn frame_once(sim: bool, single: bool, format: &str) -> anyhow::Result<()> {

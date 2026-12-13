@@ -35,6 +35,11 @@ pub trait Device: Send {
     fn state(&self) -> RunState;
     fn settings(&self) -> Settings;
     /// Закодировать (через [`crate::protocol`]) и отправить настройки прибору.
+    /// Позволяет командам панели (run/stop/single/apply)Bud прерывать долгий
+    /// захват: флаг выставляется до ожидания mutex, читатель кадров проверяет
+    /// его в циклах ожидания и отпускает замок. По умолчанию — глухо.
+    fn attach_cmd(&mut self, _flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {}
+
     fn apply_settings(&mut self, s: &Settings) -> Result<()>;
     /// Смена настроек без срыва оцифровки: на ходу — в межкадровое окно,
     /// на останове — сразу. Дефолт для простых реализаций — обычное применение.

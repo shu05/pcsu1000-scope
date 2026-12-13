@@ -110,7 +110,7 @@ impl Default for Settings {
         Self {
             vdiv1: 2, // 0.5 V/div
             vdiv2: 2,
-            time: 9, // 0.1 ms/div — окно 1 мс, видно меандр 1 кГц + синус 500 Гц
+            time: 8, // 0.2 ms/div — окно 2 мс; шаг 0.1 ms у прибора отсутствует
             ypos1: 0,
             ypos2: 0,
             coup1: Coupling::Dc,

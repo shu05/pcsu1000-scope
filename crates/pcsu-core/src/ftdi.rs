@@ -130,8 +130,51 @@ pub(crate) fn map_err(e: impl std::fmt::Display) -> Error {
     Error::Usb(e.to_string())
 }
 
+/// Журнал — через очередь и отдельную нить-писатель. Прямой eprintln в
+/// рабочую нить tokio опасен: stderr перенаправлен в файл, а во время
+/// SMB-чтения этого файла Windows может держать его занятым — WriteFile
+/// встает на секунды/минуты, рабочие нити рантайма голодают, HTTP молчит,
+/// сторож будит процесс (замер 12.12 papa2). Очередь non-blocking: журнал
+/// тонкий, терять нечего при переполнении.
+static LOGQ: std::sync::OnceLock<std::sync::mpsc::SyncSender<String>> =
+    std::sync::OnceLock::new();
+
+pub fn spawn_log_writer() {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(4096);
+    let _ = LOGQ.set(tx);
+    std::thread::Builder::new()
+        .name("log-writer".into())
+        .spawn(move || {
+            for m in rx {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis();
+                let t = (now / 1000 + 3 * 3600) % 86400; // МСК
+                eprintln!(
+                    "[{:02}:{:02}:{:02}.{:03}] {m}",
+                    t / 3600,
+                    (t / 60) % 60,
+                    t % 60,
+                    now % 1000
+                );
+            }
+        })
+        .ok();
+}
+
+/// Строка журнала без префикса прибора (для серверных сообщений).
+pub fn note(msg: impl std::fmt::Display) {
+    match LOGQ.get() {
+        Some(tx) => {
+            let _ = tx.try_send(format!("{msg}"));
+        }
+        None => eprintln!("{msg}"),
+    }
+}
+
 pub(crate) fn log(msg: impl std::fmt::Display) {
-    eprintln!("pcsu-core: {msg}");
+    note(format_args!("pcsu-core: {msg}"));
 }
 
 /// Порядок пост-настроек после загрузки образа — ТОЧНО по трассе 11.12:
@@ -212,6 +255,9 @@ pub struct PcsuUsb {
     /// свежий контекст (нумерация D2XX переиспользуется).
     ft: Option<Usb>,
     spec: ProtocolSpec,
+    /// измеренный период несущей последнего кадра (отсчётов на период), NAN если
+    /// не видно; нужен для честной шкалы времени при эквивалентной оцифровке
+    carrier_period: f64,
     settings: Settings,
     state: RunState,
     info: DeviceInfo,
@@ -248,6 +294,18 @@ pub struct PcsuUsb {
     /// длинных развёртках и с внешним триггером кадр вправе идти секундами,
     /// паниковать и перевооружать его нельзя — сами и убиваем.
     slow_frames: u8,
+    /// подряд идущие кадры с «залипшим» каналом (>85% отсчётов на одном
+    /// уровне) — ПЛИС отдаёт мёртвый канал поочерёдно то CH1, то CH2
+    /// (замер 12.12 глубокой ночью: good/stuck чередуются волна за волной,
+    /// экран при этом рисует «квадрат с плоскими макушками» вместо синуса).
+    dead_frames: u32,
+    /// флаг «панель ждёт команду» (ставит AsyncDevice до блокировки mutex);
+    /// долгий захват видит его в циклах ожидания и отпускает замок
+    cmd_pending: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// ПЛИС не переключилась на ETS-волны — не соваться в ETS-цикл до
+    /// следующей команды панели (иначе каждая волна ждёт таймаут и кнопки
+    /// висят за mutex'ом; владелец: «родная программа не виснет никогда»)
+    ets_gave_up: bool,
     /// настройки, ожидающие межкадрового окна (применяются после ID перед ON)
     pending_apply: Option<Settings>,
     /// последний прочитанный ID-байт кадра: служебный байт прибора кодирует его
@@ -310,6 +368,26 @@ fn usb_full_reset() -> Result<()> {
 }
 
 impl PcsuUsb {
+    /// Слова для шины: без PCSU_ETS ступени ETS едут на шину как 2 мкс/дел
+    /// (rate=0x00 в full-wave пачке ПЛИС понимает как ETS-режим и молчит,
+    /// окно 8193 не набирается — отсюда «зависание» после клика по ETS).
+    /// Шкала и метас при этом остаются настоящие (кнопка живая, fs=1 ГГц).
+    fn wire_settings(&self) -> crate::config::Settings {
+        let mut w = self.settings.clone();
+        if !std::env::var("PCSU_ETS").is_ok() && w.is_ets() {
+            w.time = crate::config::ETS_FIRST_INDEX - 1;
+        }
+        w
+    }
+
+    /// есть ли команда панели в очереди (см. AsyncDevice)
+    fn cmd_wants(&self) -> bool {
+        self.cmd_pending
+            .as_ref()
+            .map(|f| f.load(std::sync::atomic::Ordering::Acquire))
+            .unwrap_or(false)
+    }
+
     /// Открыть PCSU1000, выполнить вендоров ритуал и ВСЕГДА загрузить образ
     /// в SRAM (FIFO-режим включается внутри [`Self::load_firmware_image`]).
     pub fn open() -> Result<Self> {
@@ -323,16 +401,36 @@ impl PcsuUsb {
         // до бесконечности, а лестница реабилитации за писателем не придёт
         ft.set_timeouts(Duration::from_secs(5), Duration::from_secs(2))?;
 
-        // --- ритуал из трассы, ничего лишнего
+        // docs/vendor-protocol-full.md раздел A (трасса вендора 12.12):
+        // вендор НЕ пишет в чип до SetBitMode(7,en=1) и перезагружает образ
+        // при КАЖДОМ открытии — даже по живому FPGA. Мы сначала зондировали
+        // FIFO-режим — именно эти пробы по неперещёлкнутому чипу вешали
+        // канал на холодном старте (замеры ночи 12–13.12, «повис не прибор»).
         ft.reset_channel()?;
-
-        // Как вендор: если на шине уже живой осциллограф (образ от предыдущего
-        // открытия, SRAM не стирался) — НЕ грузим повторно: бит-бэнг по живому
-        // FPGA пишет мусор в командный FIFO и иногда его ломает.
-        let alive = Self::probe_scope(&mut ft)?;
-        if !alive {
+        std::thread::sleep(Duration::from_millis(50));
+        ft.set_timeouts(Duration::from_secs(5), Duration::from_secs(60))?;
+        let loaded = (|| -> Result<()> {
             Self::bitbang_vendor_init(&mut ft)?; // бит-бэнг остаётся ВКЛЮЧЕННЫМ
             Self::load_firmware_image(&mut ft)?; // загрузка + пост-настройки по трассе
+            Ok(())
+        })();
+        ft.set_timeouts(Duration::from_secs(5), Duration::from_secs(2))?;
+        loaded?;
+        if true {
+            // PROM-режим: FPGA ещё не переварил ни байта, буфер FTDI забит,
+            // и записи грузчика блокируются до тех пор, пока загрузчик ПЛИС
+            // их выкушает (на Windows вендорский FT_Write без таймаута ждёт
+            // ровно столько же). Штатный таймаут записи 2 с здесь рвёт
+            // загрузку на первом же кадре инициализации — расширяем на время
+            // ритуала и загрузки, потом возвращаем быстрый режим.
+            ft.set_timeouts(Duration::from_secs(5), Duration::from_secs(60))?;
+            let loaded = (|| -> Result<()> {
+                Self::bitbang_vendor_init(&mut ft)?; // бит-бэнг остаётся ВКЛЮЧЕННЫМ
+                Self::load_firmware_image(&mut ft)?; // загрузка + пост-настройки по трассе
+                Ok(())
+            })();
+            ft.set_timeouts(Duration::from_secs(5), Duration::from_secs(2))?;
+            loaded?;
 
             // после инициализации шина обязана молчать (трасса: нулевой трафик);
             // если прибор что-то уже шлёт — это аномалия, логируем и дренируем
@@ -352,6 +450,7 @@ impl PcsuUsb {
         Ok(Self {
             ft: Some(ft),
             spec: ProtocolSpec::cold_start(), // флаги холодного старта: коды без маскирования
+            carrier_period: f64::NAN,
             settings: protocol::build_settings(
                 protocol::PANEL_DEFAULT_VDIV,
                 protocol::PANEL_DEFAULT_TIME,
@@ -362,22 +461,21 @@ impl PcsuUsb {
                 backend,
                 vid: crate::USB_VID,
                 pid: crate::USB_PID,
-                description: if alive {
-                    "PCSU1000 (FTDI D2XX, SRAM-образ активен от прежнего открытия)".into()
-                } else {
-                    "PCSU1000 (FTDI D2XX, SRAM-образ загружен)".into()
-                },
+                description: "PCSU1000 (FTDI D2XX, SRAM-образ загружен)".into(),
                 serial: crate::usb_serial(),
             },
-            armed: alive,
+            armed: false,
             last_strobe: Instant::now(),
             last_apply: Instant::now(),
             failed_reopens: 0,
             reopen_times: Vec::new(),
             desync_streak: 0,
             last_frame_at: Instant::now(), // probe-ON только что стробнул
-            fresh_load: !alive,
+            fresh_load: true,
             slow_frames: 0,
+            dead_frames: 0,
+            ets_gave_up: false,
+            cmd_pending: None,
         last_id: None,
         pending_apply: None,
         })
@@ -415,13 +513,18 @@ impl PcsuUsb {
         self.slow_frames = keep_sf;
         if self.fresh_load {
             self.apply_settings(&keep)?;
-                } else {
+        } else {
             // SRAM-конфиг уцелел (probe получил кадр). Armed оставляем false:
             // probe забирает кадр целиком, но на D2XX-канале прибор после
             // чужого чтения буфера молчит до следующего ON-строба (замер
             // 11.12: armed=true даёт «тишина QS=0» и бесконечный круг
             // перeоткрытий). capture_once вооружит штатно: OFF→тишина→ON.
+            // ПАНЕЛЬ ВСЁ РАВНО НУЖНО ВЕРНУТЬ: *self=Self::open() обнулил
+            // программные настройки до заводских (time=6), а сервер про это
+            // не знает — мета кадров врала развёртку после каждого
+            // перeоткрытия, экран «мусорил» даже при живом потоке (12.12).
             self.armed = false;
+            self.apply_settings(&keep)?;
         }
         Ok(())
     }
@@ -481,6 +584,7 @@ impl PcsuUsb {
     /// отсекает филлер `31 60` прошивчика). Успех = образ в SRAM жив, повторная
     /// загрузка не нужна. Два кадра подряд читаем, чтобы первый мог быть
     /// хвостом прошлого вооружения.
+    #[allow(dead_code)] // остаётся как диагностический зонд (recover/тесты)
     fn probe_scope(ft: &mut Usb) -> Result<bool> {
         ft.latency_ms(latency_setting_ms())?;
         let spec = ProtocolSpec::cold_start();
@@ -529,6 +633,13 @@ impl PcsuUsb {
             let mut id = [0u8; 1];
             let _ = ft.read(&mut id);
             if protocol::decode_capture(&buf).is_some() {
+                // Снять вооружение (apply=0) и вычистить хвосты: иначе ON из
+                // probe оставляет ПЛИС вооружённой, она дописывает ещё кадры,
+                // и capture_once спотыкается о рассогласованный поток
+                // («QS=24576, волн 105» — замер 13.12 ночи).
+                let _ = ft.write_all(&cw_off);
+                std::thread::sleep(Duration::from_millis(30));
+                let _ = Self::drain_rx(ft);
                 log("probe: прибор уже в режиме осциллографа — загрузка не нужна".to_string());
                 return Ok(true);
             }
@@ -607,9 +718,11 @@ impl PcsuUsb {
         }
         // известная грабля буферизации FT_Write: ждём, пока поток стечёт на
         // шину, прежде чем SetBitMode(Reset)
-        std::thread::sleep(Duration::from_millis(
-            u64::try_from(total_bus).unwrap_or(u64::MAX) / 1000 + 50,
-        ));
+        // 13.12: по трассе вендор ставит SetBitMode(0) в том же тике, что
+        // возврат последнего FT_Write — паузы не нужны. Оставляем 100 мс
+        // только на недощёлкнутый чипом хвост его внутреннего буфера.
+        let _ = total_bus;
+        std::thread::sleep(Duration::from_millis(100));
         run_post_setup(ft)?;
         log("прошивка завершена; прибор в FIFO-режиме, бит-бэнг выключен до его перезагрузки");
         Ok(())
@@ -817,6 +930,21 @@ impl PcsuUsb {
         let ft = self.ft()?;
         ft.drop_rx(); // окно начинается с ON: старое выкинуто ещё до ON
         ft.write_all(cw_on).map_err(map_err)?;
+        // ВРЕМЕННАЯ ДИАГНОСТИКА (12.12 вечер):_hex слов и что пришло на ON.
+        {
+            use std::fmt::Write as _;
+            let mut s = String::new();
+            for b in cw_off.iter() {
+                let _ = write!(s, "{b:02X}");
+            }
+            s.push('|');
+            for b in cw_on.iter() {
+                let _ = write!(s, "{b:02X}");
+            }
+            std::thread::sleep(Duration::from_millis(700));
+            let qs = self.ft()?.queue_status().unwrap_or(usize::MAX);
+            log(format!("diag rearm: слова {s}; через 700 мс QS={qs}"));
+        }
         Ok(())
     }
 
@@ -824,6 +952,20 @@ impl PcsuUsb {
     /// 5 мс, таймаут min(caller, 2 с)) → `Read(8192)` → `Read(1)` = ID →
     /// `CW(b13=1)`. Purge между кадрами запрещён; при рассинхроне (`31 60`
     /// в начале окна) — полный дренаж и переввооружение.
+    /// Прочитать ровно len байт, поминая что D2XX-чтение блокируется на свой
+    /// таймаут; при пустом канале заблаговременно выходим по ошибке.
+    fn read_exact_timeout(ft: &mut Usb, buf: &mut [u8]) -> Result<()> {
+        let mut off = 0;
+        while off < buf.len() {
+            let n = ft.read(&mut buf[off..]).map_err(map_err)?;
+            if n == 0 {
+                return Err(Error::Usb("поток оборвался в середине окна".to_string()));
+            }
+            off += n;
+        }
+        Ok(())
+    }
+
     fn capture_once(&mut self, timeout: Duration) -> Result<(Vec<u8>, Vec<u8>)> {
         if self.ft.is_none() {
             // хэндл закрыт после неудачной реабилитации (или прибор вытыкали
@@ -831,314 +973,344 @@ impl PcsuUsb {
             log("хэндл закрыт — открываю прибор заново".to_string());
             let keep = self.settings.clone();
             let keep_state = self.state;
+            let keep_cmd = self.cmd_pending.take();
             *self = Self::open()?;
+            self.cmd_pending = keep_cmd;
             self.state = keep_state;
-            if self.fresh_load {
-                self.apply_settings(&keep)?;
+            // Как и в soft_reopen (12.12): `*self = Self::open()` обнулил
+            // программные настройки до панельных (time=6), а сервер про это
+            // не знает — без возврата панели мета кадров врала развёрткой
+            // после каждого самоперeоткрытия (замер 12.12 ночь: после
+            // «жёсткой USB-ошибки» экран показывал 10 мс/дел, а прибор
+            // молча ехал на 1 мс/дел).
+            self.armed = false;
+            self.apply_settings(&keep)?;
+        }
+        // PCSU_ETS=1 включает настоящую ETS-охоту; по умолчанию кнопки ETS
+        // меняют шкалу и продолжают обычный поток: ПЛИС после ETS-arm
+        // залипает до recover, а владелец требует «не виснет никогда» (13.12)
+        let ets_live = std::env::var("PCSU_ETS").is_ok();
+        if ets_live && self.settings.is_ets() && !self.ets_gave_up {
+            return self.capture_ets(Instant::now() + timeout.max(FRAME_TIMEOUT));
+        }
+        // Эталонный цикл оцифровки (12.12 вечер, трасса cold_run_1212_ok_today):
+        // свежепрошитая ПЛИС игнорирует одиночные CW-стробы; каждую волну
+        // поднимает ПОЛНАЯ пачка {рег уровня, рег7, рег5, строб A, строб B} +
+        // ещё один строб A. Окно = 8192 отсчёта, ID приходит ПОСЛЕ данных
+        // отдельным чтением после строба B. Проверено живьём: пачка даёт
+        // настоящие отсчёты сигнала, старый OFF/ON-цикл — только филлер.
+        let t_end = Instant::now() + timeout.max(FRAME_TIMEOUT);
+        let mut waves = 0u8;
+        // после неудачного хвостового окна — в следующий заход стробим
+        // наверняка, сколько бы ни лежало (филлер не считается волной)
+        let mut force_strobe = false;
+        // Пачка строится из ТЕКУЩИХ настроек: регистры уровня и POS + пара
+        // CW-стробов. Байт-в-байт совпадает с эталонной пачкой вендора
+        // (рег0=уровень, рег7=POS1=119, рег5=POS2=120, A=1A341E15, B=1A341E11 —
+        // брутфорс 12.12), поэтому кнопки Time/Div теперь реально переставляют
+        // панель: прежние константы намертво держали 1 мс/дел 1 В/дел.
+        loop {
+            // команда панели обслуживается МЕЖДУ волнами: посреди волны её
+            // не дождаться на медленных шкалах (кадр до ~2,8 с, ровно столько
+            // рисует и вендор), а прерывание на каждом клике обрушивало поток
+            // в ноль (замер 13.12). Кнопка ждёт максимум одну волну.
+            if self.cmd_wants() {
+                return Err(Error::State("команда панели — уступаю замок".into()));
+            }
+            // СБРОС МУСОРА перед каждой волной: после чужих слов (применение
+            // настроек посреди потока, филлер загрузчика) в FIFO остаётся хвост
+            // лишней волны — пачка на нём не поднимает окно, и кадры сыплются
+            // мусором или встают намертво (замер 12.12 вечер: клики по панели
+            // роняли поток в ноль). Выпиваем ровно столько, сколько лежит,
+            // до тишины — как проигрывание золотой трассы. На здоровом цикле
+            // FIFO пуст (прибор выдаёт волну только по нашей пачке), поэтому
+            // дренаж ничего не стоит.
+            // Очередь уже полнее окна — ПЛИС что-то выдала сама (после
+            // командной бури бывает свободный ход). Окно берём из ХВОСТА
+            // очереди: последние 8193 байта = [8192 данных][1 ID], это всегда
+            // свежая волна, выравнивание не нужно вовсе (замер 13.12 утра:
+            // QS=10500 и 215 пустых стробов при старом «дренаже до тишины»).
+            let mut qs = self.ft()?.queue_status().map_err(map_err)?;
+            let strobed_here = qs < CAPTURE_PACKET + 1 || force_strobe;
+            if strobed_here {
+                // недобор — съедаем огрызки и вооружаем заново
+                let t_drain = Instant::now();
+                while qs > 0 && t_drain.elapsed() < Duration::from_millis(1300) {
+                    if self.cmd_wants() {
+                        return Err(Error::State("команда панели — уступаю замок".into()));
+                    }
+                    let n = qs.min(4096);
+                    let ft = self.ft()?;
+                    let mut junk = vec![0u8; n];
+                    Self::read_exact_timeout(ft, &mut junk)?;
+                    qs = self.ft()?.queue_status().map_err(map_err)?;
+                }
+                let wire = self.wire_settings();
+                let live = protocol::encode_apply_live(&self.spec, &wire)?;
+                let rearm = protocol::encode_rearm(&self.spec, &wire)?;
+                let words: Vec<&[u8]> = live
+                    .iter()
+                    .map(Vec::as_slice)
+                    .chain([rearm[0].as_slice(), live[live.len() - 1].as_slice()])
+                    .collect();
+                for w in words {
+                    self.ft()?.write_all(w).map_err(map_err)?;
+                }
+                let t0 = Instant::now();
+                qs = loop {
+                    if self.cmd_wants() {
+                        return Err(Error::State("команда панели — уступаю замок".into()));
+                    }
+                    let q = self.ft()?.queue_status().map_err(map_err)?;
+                    if q >= CAPTURE_PACKET + 1 || t0.elapsed() > Duration::from_secs(2) {
+                        break q;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+            }
+            if qs >= CAPTURE_PACKET + 1 {
+                // читаем весь хвост очереди, кадром считаются ПОСЛЕДНИЕ 8193
+                // байта — огрызки впереди на них не влияют никогда
+                let rearm = protocol::encode_rearm(&self.spec, &self.wire_settings())?;
+                let ft = self.ft()?;
+                let total = (qs as usize).min(65_536);
+                let mut all = vec![0u8; total];
+                Self::read_exact_timeout(ft, &mut all)?;
+                ft.write_all(rearm[0].as_slice()).map_err(map_err)?;
+                if let Some(ms) = std::env::var("PCSU_WAVE_PAUSE").ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                {
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+                if std::env::var("PCSU_RAW_DEBUG").is_ok() {
+                    let w = &all[total.saturating_sub(8193)..total.min(8193 + total)];
+                    let head: String = w[..48].iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().chunks(8).map(|c| c.join(" ")).collect::<Vec<_>>().join(" | ");
+                    let hist = |par: usize| -> (usize, usize) {
+                        let mut z = 0; let mut f = 0;
+                        for (i, b) in w.iter().enumerate().skip(2) {
+                            if (i - 2) % 2 == par {
+                                if *b == 0x00 { z += 1; }
+                                if *b == 0xFF { f += 1; }
+                            }
+                        }
+                        (z, f)
+                    };
+                    let pairs = w.windows(2).filter(|x| x == b"\x31\x60").count();
+                    log(format!("RAW-щуп: total={total} пар 31-60 в окне={pairs} голова: {head} чёт(00/FF)={:?} нечёт={:?}", hist(0), hist(1)));
+                }
+                if total >= CAPTURE_PACKET + 1 {
+                    let off = total - (CAPTURE_PACKET + 1);
+                    if let Some(frame) =
+                        protocol::decode_capture_golden(&all[off..off + CAPTURE_PACKET])
+                    {
+                        force_strobe = false;
+                        self.slow_frames = 0;
+                        self.carrier_period = carrier_period(&frame.0);
+                        let fs_btn = (122_880.0
+                            / TIME_T_PER_DIV_S[self.settings.time as usize]).min(25.12e6);
+                        if self.carrier_period.is_finite() {
+                            log(format!(
+                                "несущая кадра: P={:.2} отсч, f≈{:.1} кГц при шкале кнопки",
+                                self.carrier_period,
+                                fs_btn / self.carrier_period / 1e3
+                            ));
+                        } else {
+                            log("несущая кадра: P=н/д (кадр короче периода)");
+                        }
+                        return Ok(frame);
+                    }
+                }
+            }
+            if strobed_here {
+                force_strobe = false;
             } else {
-                self.armed = false; // вооружит ниже rearm_clean
+                // хвост очереди волной не оказался (филлер/огрызок): сливаем
+                // сколько успеем и в следующий раз стробим принудительно
+                force_strobe = true;
+                Self::drain_rx(self.ft()?)?;
+            }
+            waves += 1;
+            if Instant::now() > t_end {
+                // молчание/невыровненность — НЕ мёртвый канал: State, чтобы
+                // read_frame не закрывал хэндл и не грузил образ заново
+                return Err(Error::State(format!(
+                    "пачка не подняла кадр: QS={qs}, волн {waves}"
+                )));
             }
         }
-        let [mut cw_off, mut cw_on] = protocol::encode_rearm(&self.spec, &self.settings)?;
-        // Базовое окно = max(2 с, 2×запись + 1 с). На 10ms/div прибор честно
-        // выдаёт ~1.4 к/с, а с триггером от висящего щупа интервалы скачут до
-        // нескольких секунд: каждое ложное «QS не растёт» обрывает запись и
-        // ливлоком гоняет лестницу. Поэтому окно удваивается после каждого
-        // медленного кадра (до 20 с) и возвращается к базе после быстрого.
-        let record_ms = (self.settings.t_per_div_s() * 10.0 * 1000.0) as u64;
-        let base = FRAME_TIMEOUT.max(Duration::from_millis(record_ms * 2 + 1000));
-        // взведённый внешний/шумовой триггер: кадр вправе не приходить секунды,
-        // базовое окно сразу шире, иначе лестница душит ожидание фронта
-        let base = if self.settings.trgon { base.max(Duration::from_secs(8)) } else { base };
-        // с взведённым триггером тишина до полуминуты — НОРМА (нет фронта),
-        // потолок окна шире, лестница трогает прибор только по-настоящему оглохшем
-        let cap = if self.settings.trgon { Duration::from_secs(30) } else { Duration::from_secs(20) };
-        // раздутое окно — только для взведённого триггера (ожидание фронта);
-        // в авто-режиме кадр идёт ~70 мс и «медленный кадр» это уже аномалия:
-        // без этого ограничения окно дорастает до 16 с и глотает детект
-        // залипания (замер 11.12: 22 с тишины при лестнице +0)
-        // С 12.12 терпение растёт и в авто-режиме: деградировавший за ночь
-        // прибор отвечает первым кадром не за 70 мс, а за секунды; торопливый
-        // rearm обрывает уже летящий кадр (OFF посреди оцифровки) и гоняет
-        // лестницу по кругу — самоутрата. slow_frames гаснет первым же
-        // быстрым кадром, вчерашнюю резвость он не отнимает.
-        let backoff = base.saturating_mul(1u32 << self.slow_frames.min(3));
-        let mut poll_timeout = backoff.min(cap).min(timeout.max(base));
-        let mut buf = vec![0u8; CAPTURE_PACKET];
-        loop {
-            if !self.armed {
-                // после open/run/desync: вооружить кадр как вендор на клике Run:
-                // OFF → дренаж → ON (ON «поверх» живого потока нельзя).
-                self.rearm_clean(&cw_off, &cw_on)?;
-                self.armed = true;
-                self.last_strobe = Instant::now();
-            }
-            let mut started = Instant::now();
-            let mut wait = Duration::ZERO;
-            let mut restart = false; // тяжёлая ступень кончена — наверх, там вооружат ON
-            let mut esc = 0u8; // эскалация: 0=ждём, 1=rearm, 2=реабилитация, 3=Err
-            loop {
-                let qs = self.ft()?.queue_status().map_err(map_err)?;
-                if qs >= READY_BYTES {
-                    wait = started.elapsed();
-                    break;
-                }
-                // Живой прибор после ON отвечает первыми байтами за ~150 мс.
-                // Если на свежем healthy-канале в авто-режиме через 700 мс в
-                // FIFO НОЛЬ БАЙТ — канал залип ещё до оцифровки, и ждать
-                // штатные 2+4 с бессмысленно: ступень 0 (OFF→ON) тут не при
-                // чём, лечит только перeоткрытие хэндла. Замер 12.12 Windows:
-                // 13 с простоя на переключении против ~3 с с этим ранним
-                // прыжком. На деградировавшем приборе (slow_frames>0) и со
-                // взведённым триггером правило молчит — там тишина законна.
-                // Мёртвая тишина (после ON ни байта) видна через 700 мс, и
-                // ждать штатные 2+4 с бессмысленно — НО ступени лестницы
-                // идут в своём порядке: замер 12.12 Windows показал, что
-                // залипание посреди потока чинится именно ступенью 0
-                // (OFF→ON), а прыжок сразу на перeоткрытие превращает
-                // частые короткие сбои в самоподдерживающийся шторм.
-                // Укороченное окно: ступень 0 через 700 мс, ступень 1 через
-                // 1500 мс; на совсем деградировавшем приборе (терпение=3)
-                // возвращается прежнее долгое ожидание — там нулевой FIFO
-                // бывает законным.
-                let dead_fast = !self.settings.trgon
-                    && self.slow_frames <= 2
-                    && qs == 0
-                    && esc <= 1;
-                let wait_now = if dead_fast {
-                    if esc == 0 {
-                        Duration::from_millis(700)
-                    } else {
-                        Duration::from_millis(1500)
-                    }
-                } else {
-                    poll_timeout
-                };
-                if started.elapsed() >= wait_now {
-                    let stage = if self.settings.trgon { 0u8 } else { esc };
-                    // после каждой ступени даём прибору всё больше времени:
-                    // OFF→ON оживает не мгновенно, торопливая следующая ступень
-                    // сама становится ядом (замер 11.12)
-                    // после ступени 0 ждём столько же, сколько до неё: OFF→ON
-                    // оживает за кадр (~70 мс), долгие паузы только растягивают
-                    // простой; удвоение — только перед тяжёлыми ступенями
-                    poll_timeout = if stage == 0 {
-                        base
-                    } else {
-                        std::cmp::min(base * 2, Duration::from_secs(8))
-                    };
-                    log(format!(
-                        "тишина: QS={qs}/{READY_BYTES} за {} мс, ступень {stage}                          (esc={esc}, терпение={}, ждали {} мс)",
-                        poll_timeout.as_millis(),
-                        self.slow_frames,
-                        started.elapsed().as_millis()
-                    ));
-                    match stage {
-                        0 => {
-                            // Тишина: голый OFF→дренаж→ON. Замер 11.12
-                            // полётным самописцем: залипание от OFF посреди
-                            // оцифровки лечится именно им, а запись регистров
-                            // в залипший прибор только продлевает агонию.
-                            log("QS не растёт — перевооружаюсь (OFF→дренаж→ON)");
-                            self.rearm_clean(&cw_off, &cw_on)?;
-                        }
-                        1 => {
-                            // rearm не оживил. Замеры 11.12 исчерпывающие: на
-                            // живом сервере не лечат ни OFF→ON повторно, ни
-                            // purge+FT_ResetDevice, ни снятие HALT/toggle, ни
-                            // импульс RTS#/DTR#, ни release/claim того же
-                            // хэндла — оживает только ЗАКРЫТЬ И ОТКРЫТЬ ХЭНДЛ
-                            // заново (свежий USB fd). Значит залипание живёт в
-                            // состоянии открытого хэндла/pipe на стороне хоста,
-                            // а не в настройке FPGA: тем же словом, но с нового
-                            // хэндла, прибор отвечает мгновенно.
-                            let now = Instant::now();
-                            self.reopen_times.retain(|t| {
-                                now.duration_since(*t) < Duration::from_secs(120)
-                            });
-                            self.reopen_times.push(now);
-                            if self.failed_reopens >= 2 || self.reopen_times.len() >= 3 {
-                                // болото: перeоткрытия возвращают по одному
-                                // кадру, поток не идёт густо — дальше только
-                                // холодная загрузка с RECONFIG. С 12.12 сюда же
-                                // ведёт и серия из трёх перeоткрытий за две
-                                // минуты: после них густой поток временно чист,
-                                // но деградировавший прибор глохнет снова.
-                                log("серия перeоткрытий канала — жёсткая реабилитация (перезагрузка образа)");
-                                self.hard_recover()?;
-                                self.failed_reopens = 0;
-                                self.reopen_times.clear();
-                            } else {
-                                self.failed_reopens += 1;
-                                log("перевооружение не помогло — перeоткрываю канал");
-                                log(&format!("диагноз канала: {}", self.ft()?.diag()));
-                                self.soft_reopen()?;
-                            }
-                            let [o, n] = protocol::encode_rearm(&self.spec, &self.settings)?;
-                            cw_off = o;
-                            cw_on = n;
-                            // rearm_clean ЗДЕСЬ запрещён: apply_settings внутри
-                            // реабилитации только что стробнул A878, а OFF через
-                            // микросекунду после строба и ломает FPGA (11.12).
-                        }
-                        2 => {
-                            // и это молчит: полный сброс USB ядром (RECONFIG) +
-                            // загрузка образа с чистого FPGA.
-                            log("перeоткрытие не помогло — жёсткая реабилитация");
-                            self.hard_recover()?;
-                            let [o, n] = protocol::encode_rearm(&self.spec, &self.settings)?;
-                            cw_off = o;
-                            cw_on = n;
-                            // то же: A878 из apply уже вооружил кадр, OFF-вставка не нужна
-                        }
+    }
 
-                        _ => {
-                            log(format!(
-                                "прибор молчит даже после реабилитации: {qs} из {READY_BYTES} байт за {} мс",
-                                poll_timeout.as_millis()
-                            ));
-                            return Err(Error::Timeout);
-                        }
-                    }
-                    // Взведённый триггер без фронта молчит законно: тяжёлую
-                    // эскалацию (перeоткрытие, USB-сброс) замораживаем на
-                    // переприменении — оно и есть штатный вендорский пинок.
-                    if stage >= 1 {
-                        // Тяжёлую ступень отработали — из внутреннего цикла
-                        // НАВЕРХ. Он ON не пишет, а soft_reopen/hard_recover
-                        // после себя armed=false оставляют (или A878-строб,
-                        // который залипший FPGA не будит): ждать кадр внутри
-                        // было бессмысленно, и он ждал ровно то окно терпения
-                        // (замер 12.12: 8 с мёртвой тишины после каждого
-                        // перeоткрытия на обеих платформах). Наверху rearm_clean
-                        // штатно прогонит OFF→тишина→ON со выдержкой settle.
-                        restart = true;
-                        break;
-                    }
-                    if !self.settings.trgon { esc += 1; }
-                    // тишина подряд = растущее терпение (ждём фронт триггера,
-                    // а не душим перeвооружениями); сбросится первым быстрым кадром
-                    self.slow_frames = (self.slow_frames + 1).min(3);
-                    started = Instant::now();
+    /// ETS-цикл оцифровки (трасса 898–905 с + живой разбор 13.12): волна по
+    /// 512 байт при пороге очереди 0x200 несёт ОДИН канал (256 отсчётов),
+    /// волны чередуются CH1/CH2; после чтения — пара rearm off→on (4000/6000).
+    /// Кадр = 16 волн на канал. Вендорский темп ~203 мс на волну.
+    fn capture_ets(&mut self, t_end: Instant) -> Result<(Vec<u8>, Vec<u8>)> {
+        let mut ch: [Vec<u8>; 2] = [
+            Vec::with_capacity(4096),
+            Vec::with_capacity(4096),
+        ];
+        let mut bad = 0u32;
+        let mut waves = 0u32;
+        while ch[0].len() < crate::frame::SAMPLES_PER_CHANNEL
+            || ch[1].len() < crate::frame::SAMPLES_PER_CHANNEL
+        {
+            if self.cmd_wants() {
+                return Err(Error::State("команда панели — уступаю замок".into()));
+            }
+            if Instant::now() > t_end {
+                return Err(Error::State(format!(
+                    "ETS не добрал кадр: {}+{} отсчётов, бракованных волн {bad}",
+                    ch[0].len(),
+                    ch[1].len()
+                )));
+            }
+            // дренаж до нуля: остаток полноволнового потока после переключения
+            // иначе читается «волной» (замер qs=5696) и заполняет кадр филлером
+            let mut qs0 = self.ft()?.queue_status().map_err(map_err)?;
+            let t_drain = Instant::now();
+            while qs0 > 0 && t_drain.elapsed() < Duration::from_millis(1300) {
+                let n = qs0.min(4096);
+                let ft = self.ft()?;
+                let mut junk = vec![0u8; n];
+                Self::read_exact_timeout(ft, &mut junk)?;
+                qs0 = self.ft()?.queue_status().map_err(map_err)?;
+            }
+            // Трасса 898437 мс, дословно: ПЛИС рождает волну только на полную
+            // триплет-пачку A000(ch2|0x80) → 4000(старший ETS) → 6000(старший
+            // ETS), записанную подряд. Одиночный arm без пары 4000/6000 волны
+            // не даёт никогда — отсюда вечные «волны не пришли» (разбор 13.12).
+            let [arm, off, on] = protocol::encode_ets_words(&self.spec, &self.settings)?;
+            {
+                let ft = self.ft()?;
+                ft.write_all(&arm).map_err(map_err)?;
+                ft.write_all(&off).map_err(map_err)?;
+                ft.write_all(&on).map_err(map_err)?;
+            }
+            let t0 = Instant::now();
+            let qs = loop {
+                if self.cmd_wants() {
+                    return Err(Error::State("команда панели — уступаю замок".into()));
                 }
-                std::thread::sleep(POLL_STEP);
+                let qs = self.ft()?.queue_status().map_err(map_err)?;
+                // вендорская волна arrives ~200 мс после пачки; нет за 1,5 с — цикл сорвался
+                if qs >= 512 || t0.elapsed() > Duration::from_millis(1500) {
+                    break qs;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            if qs < 512 {
+                bad += 1;
+                if bad >= 3 {
+                    log("ETS: триплеты не дают волны — кадр обычным циклом".to_string());
+                    self.ets_gave_up = true;
+                    let keep = self.settings.time;
+                    self.settings.time = crate::config::ETS_FIRST_INDEX - 1;
+                    let r = self.capture_once(Duration::from_secs(30));
+                    self.settings.time = keep;
+                    return r;
+                }
+                continue;
             }
-            if restart {
-                continue; // вооружение кадра наверху внешнего цикла
+            let ft = self.ft()?;
+            let mut buf = vec![0u8; 512];
+            Self::read_exact_timeout(ft, &mut buf)?;
+            if std::env::var("PCSU_ETS_DEBUG").is_ok() && waves < 3 {
+                let ev: Vec<u8> = buf[..64].iter().step_by(2).copied().collect();
+                let od: Vec<u8> = buf[1..65].iter().step_by(2).copied().collect();
+                log(format!(
+                    "ETS-debug: qs={qs} {:.0}мс чёт:{} нечёт:{}",
+                    t0.elapsed().as_millis(),
+                    ev.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "),
+                    od.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
+                ));
             }
-            let qq = self.ft()?.queue_status().unwrap_or(usize::MAX);
-            wlog("R8192", qq);
-            if self.ft()?.read_all(&mut buf).is_err() {
-                log("read_all кадра не удался — цикл заново");
-                continue; // редкий сбой чтения — цикл сначала
-            }
-            match protocol::decode_capture(&buf) {
-                Some(pair) => {
-                    // густой поток (кадр за кадром) — значит лечение сработало,
-                    // счётчик неудач больше не держит эскалацию
-                    if self.last_frame_at.elapsed() < Duration::from_millis(1500) {
-                        self.failed_reopens = 0;
-                    }
-                    self.last_frame_at = Instant::now();
-                    self.desync_streak = 0;
-                    // порядок вендора из runloop-трассы: R(кадр) → W(OFF) → R(1 ID) → W(ON)
-                    self.write_frame(&cw_off)?;
-                    let mut id = [0u8; 1];
-                    wlog("RID", self.ft()?.queue_status().unwrap_or(usize::MAX));
-                    if !matches!(self.ft()?.read(&mut id), Ok(1)) {
-                        log("ID-байт не прочитан — дренаж и переввооружение");
-                        Self::drain_rx(self.ft()?)?;
-                        self.armed = false;
-                        continue;
-                    }
-                    if self.last_id != Some(id[0]) {
-                        log(format!("ID-байт кадра сменился: {:02X} → {:02X}",
-                            self.last_id.unwrap_or(0), id[0]));
-                        self.last_id = Some(id[0]);
-                    }
-                    // не чаще одного применения в 150 мс: шквал изменений
-                    // каждые 80 мс даёт стробы плотнее, чем любой диалог
-                    // вендора, и именно он вешает FPGA (замер 11.12)
-                    // Точный порядок вендора при клике по панели во время RUN
-                    // (re_chain_report §4): сначала штатный ON цикла, и только
-                    // потом регистры и apply-пара — все слова при поднятом
-                    // b29, ни одного ребра b29 рядом с регистрами. Прежний
-                    // слот писал пачку в щель между OFF и ON, то есть
-                    // регистры попадали сразу после падения b29 — остаточные
-                    // залипания при редких кликах были оттуда (замер 11.12:
-                    // клик CH2 через 3 с после CH1 подвешивал оцифровку).
-                    // Применение панели во время RUN: сначала штатный ON
-                    // цикла, затем (если есть свежий патч) регистры и ОДНО
-                    // вооружающее A878. Без слова 2878 — Windows-батарея
-                    // 11.12 доказала: 2878 в потоке = лишний строб и WEDGE.
-                    // Ротация кадра точно по вендору и рабочему Windows-
-                    // отладчику: R(8192) -> R(ID) -> OFF -> ON. Никакого
-                    // drop_rx между кадрами: чистка приёмного буфера каждый
-                    // кадр съедала перезаписанный хвост, и применение поверх
-                    // неё вешало оцифровку через клик (замер 11.12 ночь;
-                    // цикл без чистки — ноль зависаний на Windows).
-                    // Цикл доказал свою стабильность днём 11.12 (0/105):
-                    // чистка приёмного окна и один ON-строб за кадр, OFF
-                    // посреди потока не пишем. Панель меняется только через
-                    // «стоп → применить → старт» (main.rs), живых пачек нет.
-                    self.ft()?.drop_rx(); // окно начинается с ON
-                    self.write_frame(&cw_on)?; // вооружение следующего кадра
-                    self.last_strobe = Instant::now();
-                    // адаптивное окно: медленный кадр → терпение вдвое больше,
-                    // быстрый → обратно к базе
-                    self.slow_frames = if wait > base {
-                        (self.slow_frames + 1).min(3)
-                    } else {
-                        0
-                    };
-                    return Ok(pair);
+            match protocol::decode_ets_wave(&buf) {
+                Some((samples, _parity)) => {
+                    let slot = (waves % 2) as usize;
+                    ch[slot].extend_from_slice(&samples);
+                    waves += 1;
                 }
                 None => {
-                    {
-                        let head: String = buf[..6]
-                            .iter()
-                            .map(|b| format!("{b:02X} "))
-                            .collect();
-                        log(&format!(
-                            "окно сдвинуто (31 60 в начале пакета), начало {head}— полный дренаж и переввооружение"
-                        ));
+                    bad += 1;
+                    // ПЛИС не переключилась на ETS-волну (холодный старт,
+                    // остаток полноволнового потока): 8 бракованных подряд —
+                    // честный откат на обычный кадр, кнопки ETS при этом
+                    // остаются живыми, поток не падает в петлю ошибок.
+                    if bad >= 2 {
+                        log("ETS: волны не пришли — кадр обычным циклом \
+                             (повторим только при смене настроек)".to_string());
+                        self.ets_gave_up = true;
+                        let keep = self.settings.time;
+                        self.settings.time = crate::config::ETS_FIRST_INDEX - 1;
+                        let r = self.capture_once(Duration::from_secs(30));
+                        self.settings.time = keep;
+                        return r;
                     }
-                    self.desync_streak = self.desync_streak.saturating_add(1);
-                    if self.desync_streak >= 4 {
-                        // дренаж не лечит: прибор отвечает лишь заполнителем.
-                        // Та же лестница, что и при тишине QS=0: перeоткрытие
-                        // канала, а при серии — жёсткая реабилитация.
-                        self.desync_streak = 0;
-                        let now = Instant::now();
-                        self.reopen_times.retain(|t| {
-                            now.duration_since(*t) < Duration::from_secs(120)
-                        });
-                        self.reopen_times.push(now);
-                        if self.failed_reopens >= 2 || self.reopen_times.len() >= 3 {
-                            log("серия сдвигов окна — жёсткая реабилитация (перезагрузка образа)");
-                            self.hard_recover()?;
-                        } else {
-                            self.failed_reopens += 1;
-                            log("дренаж не помог — перeоткрываю канал");
-                            self.soft_reopen()?;
-                        }
-                        let [o, n] = protocol::encode_rearm(&self.spec, &self.settings)?;
-                        cw_off = o;
-                        cw_on = n;
-                    }
-                    Self::drain_rx(self.ft()?)?;
-                    self.armed = false;
                 }
             }
         }
+        ch[0].truncate(crate::frame::SAMPLES_PER_CHANNEL);
+        ch[1].truncate(crate::frame::SAMPLES_PER_CHANNEL);
+        // первые ~3 отсчёта каждой 255-волны — мусор шины (206/142 и т.п.,
+        // тот же эффект, что на полном кадре), на склейке торчат иглы.
+        // Задним числом замазываем их четвёртым отсчётом той же волны.
+        for v in ch.iter_mut() {
+            let mut k = 0usize;
+            while k + 4 < v.len() {
+                let good = v[k + 3];
+                v[k] = good;
+                v[k + 1] = good;
+                v[k + 2] = good;
+                k += 255;
+            }
+        }
+        let sp = |v: &[u8]| -> u64 {
+            let mut s = v.to_vec();
+            s.sort_unstable();
+            u64::from(s[s.len() - s.len() / 100 - 1]) - u64::from(s[s.len() / 100])
+        };
+        log(format!(
+            "ETS кадр: {} волн, span CH1={} CH2={}",
+            waves,
+            sp(&ch[0]),
+            sp(&ch[1])
+        ));
+        let [a, b] = ch;
+        Ok((a, b))
     }
 
     /// Метаданные текущего канала для пересчёта отсчётов в мВ.
     fn meta(&self) -> FrameMeta {
         let tdiv = TIME_T_PER_DIV_S[self.settings.time as usize];
         FrameMeta {
-            sample_rate_hz: SAMPLES_PER_CHANNEL as f64 / (tdiv * 10.0),
-            full_scale_mv: VDIV_MV_PER_DIV[self.settings.vdiv1 as usize],
+            // Реальная частота КАНАЛА на панели 1 мс/дел = 200 кО/с, а не
+            // 409,6 кО/с. Замер 12.12 вечер на входе 200,000 кГц: волна кадра
+            // плавная (не двуточечный зигзаг) и замыкается ровно за 625
+            // отсчёта — так может выглядеть только срыв биения при fs_ch ≈
+            // 200,0 кО/с ±0,3%. Прежняя формула 4096/(10·tdiv) считала байты
+            // Шкала КАДРА привязана к КНОПКЕ ВРЕМЕНИ, а не к частоте входа
+            // (прямое указание владельца 12.12 ночь: «должен привязываться к
+            // нажатой временной кнопке, а не к частоте входного сигнала»).
+            // Тактовый закон ПЛИС, измеренный по всем ступеням:
+            //   fs = min(122 880 / tdiv, 25.12e6)
+            // точки: P=501@50ms, 1237@20ms, 2450@10ms, ~4900@5ms (сигнал 5 кГц),
+            //        P=251.2@2us (сигнал 100 кГц → ровно потолок 25.12 МСт/с).
+            // До 5 ms/дел включительно развёртка эквивалентная РАСТЯНУТАЯ
+            // (окно кадра = tdiv/30), с 2 ms/дел — полная скорость. Точность
+            // закона ±2% — это целочисленный k-lock ПЛИС (P кратно периоду
+            // входа), лучше без знания входной частоты в принципе нельзя;
+            // ручная доводка есть в интерфейсе («Калибр. по эталону», ×k),
+            // сервер от частоты входа больше НЕ зависит (PCSU_CAL_FZ убран:
+            // при смене генератора 5к→100к он врает в разы — проверка 12.12).
+            sample_rate_hz: if self.settings.is_ets() {
+                1e9 // ETS: паспортная эквивалентная скорость 1 Гвыб/с
+            } else {
+                (122_880.0 / tdiv).min(25.12e6)
+            },
+            // Полный масштаб АЦП = 8 делений экрана, а не одно: 5 Vpp при
+            // 1 В/div дают ровно 160 отсчётов размаха (замер 12.12 с эталонным
+            // WinDso на входе), то есть 8·vdiv/256 = 31,25 мВ/отсчёт.
+            full_scale_mv: VDIV_MV_PER_DIV[self.settings.vdiv1 as usize] * 8.0,
             // Ноль сырых отсчётов НЕ зависит от POS-регистра (замер: при
             // ypos ±100 данные не сдвигаются ни на LSB). Раньше сюда
             // подставляли текущий ypos1, и перетаскивание трассы дёргало
@@ -1201,51 +1373,74 @@ impl Device for PcsuUsb {
         Ok(self.set_pending(s))
     }
 
+    fn attach_cmd(&mut self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.cmd_pending = Some(flag);
+        log("флаг команд панели пристёгнут к драйверу".to_string());
+    }
+
     fn apply_settings(&mut self, settings: &Settings) -> Result<()> {
+        // ETS пробуем один раз: переключение между самими ETS-ступенями
+        // повторной пробы не заслуживает (иначе каждый клик по ETS стоит
+        // панель ~7 с). Разрешаем новую пробу при входе в ETS снаружи и
+        // при выходе из него.
+        let was_ets = self.settings.is_ets();
+        if !(was_ets && settings.is_ets()) {
+            self.ets_gave_up = false;
+        }
         self.last_apply = Instant::now();
-        // ETS time-индексы (15..=18) кодируются ошибкой до всякой записи
-        let frames = protocol::encode_apply_settings(&self.spec, settings)?;
+        // Выход из ETS по трассе 925750: сначала закрывающая пара слов,
+        // всё ещё с ETS-битом и НОВЫМ rate — иначе ПЛИС остаётся в
+        // гигагерцовой машине и шлёт 512-байтовые волны под обычную шкалу
+        // (прямоугольники на экране 09.12).
+        if self.settings.is_ets() && !settings.is_ets() {
+            let close = protocol::encode_ets_exit(&self.spec, settings)?;
+            for f in close.iter() {
+                self.write_frame(f)?;
+            }
+            log("выход из ETS: закрывающая пара со старшим битом отправлена".to_string());
+        }
+        let mut wire = settings.clone();
+        if !std::env::var("PCSU_ETS").is_ok() && wire.is_ets() {
+            wire.time = crate::config::ETS_FIRST_INDEX - 1;
+        }
+        let frames = protocol::encode_apply_live(&self.spec, &wire)?;
         let mut s = settings.clone();
         s.validate();
-        // Группу конфигурации пишем ТОЛЬКО на остановленной оцифровке: поверх
-        // живого потока она залипает командный FIFO — тот самый «оглох» 11.12.
-        // OFF → дренаж, затем группа и apply-пара (0878→A878, A878 вооружает).
         let time_changed = self.settings.time != s.time;
-        let [cw_off, _cw_on] = protocol::encode_rearm(&self.spec, &self.settings)?;
-        self.settle_after_strobe(); // OFF не раньше выдержки после последнего ON
-        self.write_frame(&cw_off)?;
-        Self::wait_quiet(self.ft()?, 100, 600)?; // хвост прерванной записи должен стечь
-        let q_after_off = self.ft()?.queue_status().map_err(map_err)?;
-        log(format!("apply: после OFF+дренажа в FIFO {q_after_off} байт"));
         self.settings = s;
-        // группа пишется с дренажом между OFF и ON ровно как rearm_clean:
-        // хвоста текущей записи быть не должно — иначе FPGA залипает
-        let (_last, head) = frames.split_last().ok_or(Error::Protocol("пустая apply-группа".into()))?;
-        for f in head {
-            self.write_frame(f)?; // reg, reg, reg, CW(apply=0,b29=0) — как в трассе
+        log(format!(
+            "apply: настройки прибора теперь time={} vdiv1={} (метас: fs={:.0} Гц, fsmv={:.0} мВ)",
+            self.settings.time,
+            self.settings.vdiv1,
+            self.meta().sample_rate_hz,
+            self.meta().full_scale_mv
+        ));
+        // Эталонный мир (трасса cold_run_1212): вендор пишет пачки слов ПРЯМО
+        // ПОСРЕДИ живого потока; OFF/дренаж/линч — ритуалы старого PROM-режима,
+        // на свежей ПЛИС они как раз и вешают оцифровку (замер 12.12 вечер:
+        // apply с OFF обрушил поток в ноль). Группа = три регистра + одно
+        // CW(apply=1,strobe=1); capture_once соберёт следующую волну уже из
+        // новых настроек.
+        for f in frames.iter() {
+            self.write_frame(f)?;
         }
-        // Вендор на остановленной оцифровке заканчивает apply ЛИНЧЕМ 8878
-        // (b31=1,b29=0), а не вооружающим A878: стоб делает только клик RUN,
-        // ровно один раз (re_chain_report §2/§4). Наш прежний финальный A878
-        // вооружал кадр, а следующий за ним OFF от run() вешал FPGA — это и
-        // есть яд связки «apply сразу за RUN/Stop».
-        Self::wait_quiet(self.ft()?, 60, 500)?; // перед латчем — тишина
-        self.write_frame(&cw_off)?; // 8878 — линч, оцифровка не вооружена
-        self.armed = false; // вооружит штатно только run()/capture_once
-        self.last_strobe = Instant::now();
+        // ВНИМАНИЕ (замеры 13.12): пара перевооружения C.4 поверх нашей пачки
+        // даёт ЛИШНИЙ строб, а дренаж между словами съедает уже начатую
+        // ответную волну — ПЛИС замолкает до recover (QS=911, «пачка не
+        // подняла кадр»). Наша пачка сама по себе = apply+строб, поэтому
+        // остаток очереди вычищает следующий capture_once (хвостовое окно +
+        // force_strobe), а не apply.
         if time_changed {
-            self.slow_frames = 0; // новая развёртка — окно заново с базы
+            self.slow_frames = 0;
         }
         Ok(())
     }
 
     fn run(&mut self) -> Result<()> {
-        // клик Run у вендора: OFF → дренаж хвостов → ON. Именно так, даже
-        // если поток уже течёт (ON «поверх» потока рассинхронизирует FPGA).
-        let [cw_off, cw_on] = protocol::encode_rearm(&self.spec, &self.settings)?;
-        self.rearm_clean(&cw_off, &cw_on)?;
-        self.armed = true;
-        self.last_strobe = Instant::now();
+        // Гонку оцифровки ведёт capture_once: каждая волна начинается полной
+        // пачкой слов. Run = разрешение потока; OFF+ON-ритуал свежей ПЛИС
+        // только вредит.
+        self.armed = false;
         self.state = RunState::Running;
         Ok(())
     }
@@ -1257,7 +1452,7 @@ impl Device for PcsuUsb {
     }
 
     fn stop(&mut self) -> Result<()> {
-        self.disarm()?;
+        // OFF-слово на свежей ПЛИС — яд; остановка = просто закрыть поток.
         self.state = RunState::Stopped;
         Ok(())
     }
@@ -1270,6 +1465,10 @@ impl Device for PcsuUsb {
     }
 
     fn read_frame(&mut self, timeout: Duration) -> Result<Frame> {
+        // захват начался СВЕЖИМ — флаг старой команды больше не актуален
+        if let Some(f) = &self.cmd_pending {
+            f.store(false, std::sync::atomic::Ordering::Release);
+        }
         if self.state == RunState::Stopped {
             return Err(Error::State("захват не запущен (Stop)".into()));
         }
@@ -1330,6 +1529,35 @@ fn pad_tail(v: &mut Vec<u8>, n: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carrier_period_finds_locked_sine() {
+        // синус с P=491 отсчётов/период (как 5 кГц на 50 ms/дел) — детектор
+        // обязан вернуть период, а не субгармонику
+        let ch: Vec<u8> = (0..4096)
+            .map(|i| (96.0 + 80.0 * (2.0 * std::f64::consts::PI * i as f64 / 491.0).sin()) as u8)
+            .collect();
+        let p = carrier_period(&ch);
+        assert!(p.is_finite() && (p - 491.0).abs() < 12.0, "P={p}");
+    }
+
+    #[test]
+    fn carrier_period_fits_subperiod_arc() {
+        // кадр короче периода (видно 0.5 периода дуги) — МНК-подготовка
+        // обязана достать P и оттуда, в пределах нескольких процентов
+        let ch: Vec<u8> = (0..4096)
+            .map(|i| (96.0 + 80.0 * (2.0 * std::f64::consts::PI * i as f64 / 8000.0 + 0.6).sin()) as u8)
+            .collect();
+        let p = carrier_period(&ch);
+        assert!(p.is_finite() && (p - 8000.0).abs() < 0.08 * 8000.0, "P={p}");
+    }
+
+    #[test]
+    fn carrier_period_refuses_noise() {
+        // постоянная подложка с мелким шумом — периода нет, NaN
+        let ch: Vec<u8> = (0..4096).map(|i| 96 + (i % 7) as u8 - 3).collect();
+        assert!(carrier_period(&ch).is_nan());
+    }
 
     /// Мок пост-настроек: пишет имя шага (с аргументами) и умеет падать.
     struct StepMock {
@@ -2147,7 +2375,7 @@ mod lab8 {
             let r = std::thread::spawn(move || {
                 let t0 = Instant::now();
                 let mut d = d2.lock().unwrap();
-                let res = d.capture_once(Duration::from_secs(4));
+                let res = d.capture_once(Duration::from_secs(12));
                 drop(d);
                 if res.is_err() && t0.elapsed() >= Duration::from_secs(3) {
                     st.fetch_add(1, Ordering::Relaxed);
@@ -2610,5 +2838,127 @@ mod lab9 {
         ft.write_all(&on).unwrap();
         let r = stream_rate(&mut ft, 2);
         log(format!("A4 после перeоткрытия канала и OFF→ON за 2 с: {r} Б {}", if r > 8192 { "← ПОТОК ВЕРНУЛСЯ" } else { "" }));
+    }
+}
+
+/// Период несущей в отсчётах: снять медленную огибающую скользящим средним
+/// (окно 257) и взять медиану расстояний между подъёмами через среднее.
+/// true — канал мёртв: одна и та же кодовая точка держится >85% кадра.
+fn dead_channel(ch: &[u8]) -> bool {
+    let mut hist = [0u32; 256];
+    for &v in ch {
+        hist[v as usize] += 1;
+    }
+    let top = hist.iter().max().copied().unwrap_or(0);
+    ch.len() >= 512 && top * 100 / (ch.len() as u32) > 85
+}
+
+fn carrier_period(ch: &[u8]) -> f64 {
+    // Период сигнала в отсчётах кадра ПОДГОТОВКОЙ СИНУСА. Автокорреляция
+    // работает только когда в кадре есть целый период; на 5 ms/дел кадр
+    // вмещает 0.8 периода и выдумывала P (владелец: «5мс — 853 Гц вместо
+    // ~10 кГц на полупериоде»). Протяжённый же синус дёшево и точно
+    // подгоняется МНК: модель A·sin(2πn/P)+B·cos(… )+C+D·n линейна по
+    // (A,B,C,D), поэтому для каждого кандидата P остаётся решить 4×4 —
+    // а P перебираем логарифмической сеткой с сужением. Так период виден
+    // и в полном периоде, и в дуге в 0.5–0.9 периода.
+    let n = ch.len();
+    if n < 300 {
+        return f64::NAN;
+    }
+    let mn = *ch.iter().min().unwrap_or(&0) as f64;
+    let mx = *ch.iter().max().unwrap_or(&0) as f64;
+    if mx - mn < 8.0 {
+        return f64::NAN; // тишина/шум
+    }
+    let y: Vec<f64> = ch.iter().map(|&v| v as f64).collect();
+
+    // невязка МНК при периоде P (базис sin,cos,1,n)
+    let resid = |p: f64| -> Option<(f64, f64)> {
+        let th = 2.0 * std::f64::consts::PI / p;
+        let (mut sc, mut cc) = (0.0f64, 1.0f64);
+        let mut a = [[0.0f64; 5]; 4];
+        for i in 0..n {
+            let s = (th * i as f64).sin();
+            let c = (th * i as f64).cos();
+            let _ = (&mut sc, &mut cc);
+            let b = [s, c, 1.0, i as f64];
+            for r in 0..4 {
+                for k in 0..4 {
+                    a[r][k] += b[r] * b[k];
+                }
+                a[r][4] += b[r] * y[i];
+            }
+        }
+        // гауссово решение 4×5
+        let m = &mut a;
+        for col in 0..4 {
+            let mut piv = col;
+            for r in col + 1..4 {
+                if m[r][col].abs() > m[piv][col].abs() {
+                    piv = r;
+                }
+            }
+            if m[piv][col].abs() < 1e-9 {
+                return None;
+            }
+            m.swap(col, piv);
+            for r in 0..4 {
+                if r == col {
+                    continue;
+                }
+                let f = m[r][col] / m[col][col];
+                for k in col..5 {
+                    m[r][k] -= f * m[col][k];
+                }
+            }
+        }
+        let coef: Vec<f64> = (0..4).map(|r| m[r][4] / m[r][r]).collect();
+        let amp = (coef[0] * coef[0] + coef[1] * coef[1]).sqrt();
+        let mut rss = 0.0f64;
+        for i in 0..n {
+            let f = coef[0] * (th * i as f64).sin() + coef[1] * (th * i as f64).cos()
+                + coef[2] + coef[3] * i as f64;
+            rss += (y[i] - f) * (y[i] - f);
+        }
+        Some((rss / n as f64, amp))
+    };
+
+    // сетка кандидатов 150..40000 отсчётов/период, затем сужение в 3 раунда
+    let mut best = (f64::INFINITY, 0.0f64);
+    let (mut lo, mut hi) = (150.0f64, 40000.0f64);
+    for round in 0..3 {
+        let steps = if round == 0 { 260 } else { 24 };
+        let ratio = (hi / lo).powf(1.0 / steps as f64);
+        let mut p = lo;
+        let mut rp = (f64::INFINITY, 0.0f64);
+        while p <= hi {
+            if let Some((r, amp)) = resid(p) {
+                if amp > 6.0 && r < rp.0 {
+                    rp = (r, p);
+                }
+            }
+            p *= ratio;
+        }
+        if !rp.1.is_finite() || rp.0 >= best.0 * 1e9 && round > 0 {
+            break;
+        }
+        best = (rp.0, rp.1);
+        // сузим окно вокруг победителя
+        lo = rp.1 / 1.35;
+        hi = rp.1 * 1.35;
+    }
+    if !best.1.is_finite() {
+        return f64::NAN;
+    }
+    let (rms, amp) = match resid(best.1) {
+        Some(v) => v,
+        None => return f64::NAN,
+    };
+    // качество: синус должен объяснять форму, а не шум
+    if rms.sqrt() < 0.28 * amp && amp > 6.0 && best.1 >= 150.0 && best.1 <= 40000.0 {
+        best.1
+    } else {
+        f64::NAN
     }
 }

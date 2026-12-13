@@ -92,6 +92,14 @@
           <button class="tiny" id="zmh">−</button><input type="text" class="mono readout zin" id="ro-zh" value="×1" title="Ввести коэффициент зума горизонтали напрямую: 8 или ×8 (от 1 до 1000)"><button class="tiny" id="zph">+</button>
         </span>
       </div>
+      <div class="ctl-row" title="Реальный такт ПЛИС подстраивается под входной сигнал. Впишите частоту генератора (Гц), которая сейчас на входе, — линейки времени, курсоры и частотомер пересчитаются по эталону.">
+        <label>Калибр. по эталону</label>
+        <span class="zgrp">
+          <input type="text" class="mono readout zin" id="in-fref" style="width:96px" placeholder="Гц, напр. 10000">
+          <button class="tiny" id="btn-fref">OK</button><button class="tiny" id="btn-fref0" title="Сбросить калибровку">×1</button>
+        </span>
+        <span class="mono readout" id="ro-fsc">×1.000</span>
+      </div>
     </div>
     <div class="sec hidden" id="sa-sec">
       <div class="sec-title h">SPECTRUM · SA/SPECTRO</div>

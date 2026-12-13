@@ -106,8 +106,11 @@ pub struct ProtocolSpec {
     pub vdiv_raw_ch2: [Option<u8>; 9],
     /// Флаги «канал включён» (e732/e734): true → маска, false → OR-флаг OFF.
     pub ch_on: [bool; 2],
-    pub ch_mask_on: [u8; 2], // CH1 &= 0x5F, CH2 &= 0x3F (подтв. золотым словом)
-    pub ch_or_off: [u8; 2],  // выключен: CH1 |= 0x10 (e733==0), CH2 |= 0x20 (e735==0)
+    pub ch_mask_on: [u8; 2], // включённый канал уходит wire-формой без маски (прогон 12.12)
+    /// Выключенный канал: байт **& 0xDF** — бит b5 (0x20) есть флаг «канал включён»
+    /// для обоих каналов (прогон 12.12 ночь: 2C→0C, 24→04, 53→33 при On/Off).
+    pub ch_mask_off: [u8; 2],
+    pub ch_or_off: [u8; 2],  // (старая модель, больше не применяется на проводе)
     // ---- коды развёртки: поле rate (биты 0..7 старшего слова); лестница
     // подтверждена живьём (7C=100µs, 7D=50µs, 7E=20µs, 40=10µs, 20=5µs).
     // ETS (индексы 15..18) первой версией НЕ реализован: код 0x00 и b30/0x80.
@@ -135,10 +138,24 @@ pub struct ProtocolSpec {
 
 impl Default for ProtocolSpec {
     fn default() -> Self {
-        let mut vdiv_raw_ch1 = [None; 9];
-        vdiv_raw_ch1[5] = Some(0x69); // 50mV: e720=0x1e → wire 0x69 (трасса)
-        let mut vdiv_raw_ch2 = [None; 9];
-        vdiv_raw_ch2[6] = Some(0x42); // 20mV: e721=0x0e → wire 0x42 (трасса)
+        // Wire-форма байтов канала (включён) — прогон панелей вендора 12.12.2026,
+        // fp_9256.log: CH1 нажатия 2V…5mV дали ровно эти 9 слов в CW:
+        // 24 2c 6c 21 29 69 22 2a 6a (совпали с switch(e720/e721) из кода).
+        let vdiv_raw_ch1: [Option<u8>; 9] = [
+            Some(0x24), Some(0x2C), Some(0x6C), Some(0x21), Some(0x29),
+            Some(0x69), Some(0x22), Some(0x2A), Some(0x6A),
+        ];
+        let mut vdiv_raw_ch2: [Option<u8>; 9] = [
+            Some(0x48), Some(0x58), Some(0x59), Some(0x44), Some(0x54),
+            Some(0x55), Some(0x42), Some(0x52), Some(0x53),
+        ];
+        // ВРЕМЕННЫЙ ЛАЗЕЙКА ДЛЯ ЗАМЕРОВ (12.12 ночь, разбор «2V/div saturates»):
+        // PCSU_RAW_CH2_0=xx переопределяет код шага 2V на канале 2.
+        if let Some(v) = std::env::var("PCSU_RAW_CH2_0").ok()
+            .and_then(|s| u8::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+        {
+            vdiv_raw_ch2[0] = Some(v);
+        }
         Self {
             bitbang_mask: 0x07,
             reg_sync: 0xFD,
@@ -158,12 +175,27 @@ impl Default for ProtocolSpec {
             vdiv_raw_ch1,
             vdiv_raw_ch2,
             ch_on: [true; 2], // дефолт драйвера = каналы включены (как вендор)
-            ch_mask_on: [0x5F, 0x3F],
+            // В эталонной сессии (и в прогоне 12.12) флаги e732/e733 нулевые:
+            // включённый канал уходит НАПРЯМУЮ wire-формой (0x2c/0x58/0x6c…
+            // наблюдались целиком), маски &0x5F/&0x3F не применялись.
+            // 13.12 вечер: маска CH1 &0x5F оказалась МИСРИДОМ трассы. Слово
+            // lo=0C48 — это не «1V с маской», а CH1 ВЫКЛ: в трассе 112 c его
+            // привели туда именно кнопкой канала (6A→4A = &DF, офф-маска).
+            // Вендор во всех CW шлёт wire-форму ЦЕЛИКОМ (2C58, 2458, 6C..),
+            // а &0x5F чистит бит5 = маркер «канал выключен»: прибор глушил
+            // CH1 в 00/FF (утренние прямоугольники владельца). Маску сняли.
+            ch_mask_on: [0xFF, 0xFF],
+            ch_mask_off: [0xDF, 0xDF],
             ch_or_off: [0x10, 0x20],
             rate_codes: [
-                0x60, 0x70, 0x61, 0x62, 0x71, 0x72, 0x78, 0x79, 0x7A, 0x7C, 0x7D, 0x7E, 0x40,
-                0x20, 0x00, 0x00, 0x00, 0x00, 0x00,
-            ], // idx14 (2µs) = 0x00 + множитель; idx15..18 ETS = 0x00 + b30/|0x80 // TODO(protocol-re): множители ETS
+                0x60, 0x61, 0x62, 0x70, 0x71, 0x72, 0x78, 0x79, 0x7A, 0xFF, 0x7C, 0x7D, 0x7E,
+                0x40, 0x20, 0x00, 0x00, 0x00, 0x00,
+            ], // прогон времени вендором 12.12.2026 (fp_9256.log) + switch(e722→e739):
+               // 100ms=60 50=61 20=62 10=70 5=71 2=72 1m=78 .5=79 .2=7a | 50u=7c 20u=7d 10u=7e
+               // 5u=40 2u=20 (1u=00 — в нашей лесенке шага 1µs нет). Кнопка 0.1ms у вендора
+               // МЁРТВАя: в switch нет ветки, нажатие не меняло CW (проверено живьём);
+               // 0xFF = sentinel, time_rate() отвечает Err. Раньше idx9 притворялся 100µs
+               // и дефолт 0.1ms реально ехал как 50µs. // TODO(protocol-re): ETS-множители idx15..18
             trg_src_ch1: 0,
             trg_src_ch2: 1, // трасса: 0=Ch1, 1=Ch2, 2=Ext
             trg_src_ext: 2,
@@ -231,6 +263,12 @@ pub struct CwParams {
     pub lvl_en: bool,   // b27 e72c — разрешение уровня (наш trgon)
     pub edge_bit: bool, // b28 e72d — уже с учётом инверсии при Ch2
     pub ets: bool,      // b30; также rate|=0x80 и ch2|=0x80
+    /// Трасса ETS 898–905 с: слова цикла ставят **только** бит 7 байта CH2
+    /// (arm A000/0CD3) или только старший бит ETS вместе с ним (4000/6000),
+    /// но НЕ таскают за собой rate|=0x80. Флаг для точного воспроизведения.
+    pub ets_ch2_only: bool,
+    /// Только старший бит ETS (b30) без побочных эффектов — для off/on слов.
+    pub ets_high_only: bool,
     pub strobe: bool,   // b29 — фаза пульса захвата
     pub apply: bool,    // b31
 }
@@ -243,8 +281,14 @@ pub fn control_word(spec: &ProtocolSpec, p: &CwParams) -> WireFrame {
         rate |= 0x80; // e91a≠0
         ch2 |= 0x80; // e8ff && e740==1
     }
+    if p.ets_ch2_only {
+        ch2 |= 0x80; // трасса ETS: бит7 CH2 есть во всех трёх словах цикла
+    }
     let low16: u16 = (u16::from(ch2)) | (u16::from(p.ch1_byte) << 8);
     let mut high16: u16 = (u16::from(rate) & 0xFF) | ((u16::from(p.src_bits & 0b11)) << 8);
+    if p.ets_high_only {
+        high16 |= 1 << spec.bit_ets; // трасса ETS: 4000/6000 без rate|0x80
+    }
     if p.lvl_en {
         high16 |= 1 << spec.bit_lvl_en;
     }
@@ -325,17 +369,60 @@ pub fn ch_byte(spec: &ProtocolSpec, ch: u8, idx: u8) -> u8 {
     if spec.ch_on[(ch & 1) as usize] {
         raw & spec.ch_mask_on[(ch & 1) as usize]
     } else {
-        raw | spec.ch_or_off[(ch & 1) as usize]
+        raw & spec.ch_mask_off[(ch & 1) as usize]
     }
 }
 
 pub fn time_rate(spec: &ProtocolSpec, idx: u8) -> Result<u8> {
+    // 13.12: ETS оживил (трасса 898–905 с): на шине все четыре кнопки ETS
+    // дают rate=0x00, отличия — в бите ETS старшего слова и бите 7 байта
+    // CH2 (это делает control_word по флагу ets).
     if idx >= crate::config::ETS_FIRST_INDEX {
-        return Err(Error::Feature(format!(
-            "ETS time/div индекс {idx} (1 GS/s) первой версией не реализован"
-        )));
+        return Ok(0x00);
     }
-    Ok(spec.rate_codes[idx as usize])
+    let code = spec.rate_codes[idx as usize];
+    if code == 0xFF {
+        return Err(Error::Feature(
+            "0.1 ms/div аппаратно не существует: у вендора кнопка без кода (прогон 12.12)"
+                .to_string(),
+        ));
+    }
+    Ok(code)
+}
+
+/// Три слова ETS-цикла ровно как трасса 898–905 с: вооружение A000/0CD3
+/// (apply+strobe, бита ETS в старшем слове НЕТ, бит7 CH2 есть), затем после
+/// чтения 512 байт — 4000/0CD3 (ETS=1, str=0) и 6000/0CD3 (ETS=1, str=1).
+pub fn encode_ets_words(
+    spec: &ProtocolSpec,
+    s: &Settings,
+) -> Result<[WireFrame; 3]> {
+    let base = CwParams {
+        ch1_byte: ch_byte(spec, 0, s.vdiv1),
+        ch2_byte: ch_byte(spec, 1, s.vdiv2),
+        rate: time_rate(spec, s.time)?,
+        src_bits: trg_src_bits(spec, s.trgsrc),
+        lvl_en: s.trgon,
+        edge_bit: edge_bit(spec, s.trgedge, s.trgsrc),
+        ets: false,
+        ets_ch2_only: true,
+        ets_high_only: false,
+        strobe: true,
+        apply: true,
+    };
+    let arm = control_word(
+        spec,
+        &CwParams { apply: true, strobe: true, ..base },
+    );
+    let off = control_word(
+        spec,
+        &CwParams { apply: false, strobe: false, ets_high_only: true, ..base },
+    );
+    let on = control_word(
+        spec,
+        &CwParams { apply: false, strobe: true, ets_high_only: true, ..base },
+    );
+    Ok([arm, off, on])
 }
 
 pub fn trg_src_bits(spec: &ProtocolSpec, src: TrgSource) -> u8 {
@@ -349,6 +436,25 @@ pub fn trg_src_bits(spec: &ProtocolSpec, src: TrgSource) -> u8 {
 /// Байт YPosition: диапозон −128..=127 со смещением центра 0x80.
 pub fn ypos_byte(spec: &ProtocolSpec, ypos: i8) -> u8 {
     (spec.ypos_center as i16 + i16::from(ypos)) as u8
+}
+
+/// Банковская поправка регистра позиции в зависимости от ступени V/div.
+/// Трасса вендора 12.12 (прогоны кнопок В/дел CH1 и CH2): REG7/REG5 при смене
+/// В/дел пересчитываются по циклу трёх значений — это не позиция курсора, а
+/// калибровочная сумма банка усилителя. Без неё ПЛИС остаётся в банке
+/// предыдущей ступени: на 2 В/дел усиление не падает вдвое, экран рисует
+/// двойной размах («размах больше и макушки плоские» — разбор 13.12 ночи).
+pub const CAL_BANK_CH1: [i16; 9] = [-9, -11, -8, -9, -11, -8, -9, -11, -8];
+pub const CAL_BANK_CH2: [i16; 9] = [-6, -3, -8, -6, -3, -8, -6, -3, -8];
+
+/// Байт регистра позиции с банковскалой выбранной ступени V/div.
+pub fn ypos_cal_byte(spec: &ProtocolSpec, ypos: i8, vdiv: u8, ch2: bool) -> u8 {
+    let bank = if ch2 {
+        CAL_BANK_CH2[vdiv.min(8) as usize]
+    } else {
+        CAL_BANK_CH1[vdiv.min(8) as usize]
+    };
+    (spec.ypos_center as i16 + i16::from(ypos) + bank).clamp(0, 255) as u8
 }
 
 /// Бит фронта b28: по наблюдению ↑→0, ↓→1; при источнике Ch2 ИНВЕРТИРУЕТСЯ
@@ -372,11 +478,48 @@ fn cw_for(spec: &ProtocolSpec, s: &Settings, apply: bool, strobe: bool) -> WireF
             src_bits: trg_src_bits(spec, s.trgsrc),
             lvl_en: s.trgon,
             edge_bit: edge_bit(spec, s.trgedge, s.trgsrc),
-            ets: s.is_ets(),
+            // ETS по трассе 898–905 с: legacy-комбо (rate|0x80 + старший бит
+            // сразу везде) прибор в ETS не вводил — волна оставалась филлером.
+            // Трасса: бит7 CH2 есть во всех словах, старший бит ETS — только
+            // в словах без apply (4000/6000), слова apply чистые (A000/0CD3).
+            ets: false,
+            ets_ch2_only: s.is_ets(),
+            ets_high_only: s.is_ets() && !apply, // трасса 898453: A000/ap=1 идёт с ets=0,
+                                       // старший бит только на 4000/6000
             strobe,
             apply,
         },
     )
+}
+
+/// Выход из ETS (трасса 925750 мс): закрывающая пара 6060→E060 — слова ВСЁ
+/// ЕЩЁ несут старший ETS-бит, но rate уже новый. Только после них ПЛИС
+/// отпускает гигагерцовую машину и снова рождает 8193-байтовые волны.
+/// Без этой пары прибор часами продолжает слать 512-байтовые ETS-волны
+/// даже после возврата на 2µs/дел: чётность данных попадает в один канал,
+/// филлер 00/FF — в другой, экран ходит «то синус, то прямоугольник»
+/// (жалоба владельца 09.12).
+pub fn encode_ets_exit(spec: &ProtocolSpec, s: &Settings) -> Result<[WireFrame; 2]> {
+    time_rate(spec, s.time)?; // s — НОВЫЕ (не-ETS) настройки
+    let mk = |apply: bool| {
+        control_word(
+            spec,
+            &CwParams {
+                ch1_byte: ch_byte(spec, 0, s.vdiv1),
+                ch2_byte: ch_byte(spec, 1, s.vdiv2),
+                rate: time_rate(spec, s.time).unwrap_or(0),
+                src_bits: trg_src_bits(spec, s.trgsrc),
+                lvl_en: s.trgon,
+                edge_bit: edge_bit(spec, s.trgedge, s.trgsrc),
+                ets: false,
+                ets_ch2_only: false, // трасса: ch2=53 без 0x80 уже здесь
+                ets_high_only: true, // старший ETS-бит — суть закрывающего слова
+                strobe: true,
+                apply,
+            },
+        )
+    };
+    Ok([mk(false), mk(true)])
 }
 
 /// Пульс оцифровки: пара CW со strobe=0 / strobe=1. Между ними драйвер держит
@@ -421,9 +564,18 @@ pub fn encode_apply_live(spec: &ProtocolSpec, s: &Settings) -> Result<Vec<WireFr
     };
     Ok(vec![
         write_register(spec, lvl_reg, s.trglevel),
+        // 13.12: банковскалу по В/дел проверили живьём — усиление от неё НЕ
+        // зависит (размах залип на одном числе при всех ступенях), дрейф
+        // ±3 LSB в трассе = смещение, не банк. Регистры позиции пишем как
+        // раньше; вопрос шага 2В/дел решаем трассой вендора (agent-7).
         write_register(spec, spec.ypos_reg_ch1, ypos_byte(spec, s.ypos1)),
         write_register(spec, spec.ypos_reg_ch2, ypos_byte(spec, s.ypos2)),
-        cw_for(spec, s, true, true), // apply=1 + strobe=1, один строб на цикл
+        // 13.12 вечер: вендор при КАЖДОМ нажатии пишет ДВА слова —
+        // сначала CW(ap=0, str=1) («2Rxx»), затем CW(ap=1, str=1) («ARxx»);
+        // трасса 78968 мс: REG0/7/5 → 2878 → A878. Одиночное A-слово
+        // недозагружает лестник усиления. Копируем пару дословно.
+        cw_for(spec, s, false, true), // ap=0, strobe=1 — подготовительное
+        cw_for(spec, s, true, true),  // ap=1, strobe=1 — применяющее
     ])
 }
 
@@ -472,6 +624,22 @@ pub fn encode_vendor_init(_spec: &ProtocolSpec) -> Vec<WireFrame> {
         .map(|b| vec![*b])
         .collect()
 }
+
+// ------------------------------------------------- эталонные слова вендора (12.12 вечер)
+// Дословные байты из золотой трассы холодного запуска (эталонная запись cold_run_1212_ok_today.log):
+// после загрузки образа ПЛИС поднимает оцифровку ТОЛЬКО полной пачкой
+// {рег уровня, рег7, рег5, строб A, строб B}; одиночные CW-стробы свежая ПЛИС
+// игнорирует. Кадры при этом идут в порядке [8192 отсчёта][ID], чётные байты —
+// CH1. Проверено живьём 12.12: пачка даёт настоящие отсчёты (ptp 240 на входе
+// 5 В), наш прежний OFF/ON-цикл — только филлер загрузчика.
+pub const GOLDEN_REG_LEVEL: &[u8] = &[0xFD, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFB, 0xFF];
+pub const GOLDEN_REG_Y1: &[u8] = &[0xFD, 0xFD, 0xFF, 0xFD, 0xFF, 0xFD, 0xFF, 0xFC, 0xFE, 0xFD, 0xFF, 0xFD, 0xFF, 0xFD, 0xFF, 0xFC, 0xFE, 0xFD, 0xFF, 0xFD, 0xFF, 0xFD, 0xFF, 0xFB, 0xFF];
+pub const GOLDEN_REG_Y2: &[u8] = &[0xFD, 0xFD, 0xFF, 0xFC, 0xFE, 0xFD, 0xFF, 0xFC, 0xFE, 0xFD, 0xFF, 0xFD, 0xFF, 0xFD, 0xFF, 0xFD, 0xFF, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFB, 0xFF];
+pub const GOLDEN_REG_ALT3: &[u8] = &[0xFD, 0xFD, 0xFF, 0xFC, 0xFE, 0xFD, 0xFF, 0xFC, 0xFE, 0xFD, 0xFF, 0xFD, 0xFF, 0xFD, 0xFF, 0xFD, 0xFF, 0xFC, 0xFE, 0xFD, 0xFF, 0xFC, 0xFE, 0xFB, 0xFF];
+pub const GOLDEN_REG_ALT4: &[u8] = &[0xFD, 0xFD, 0xFF, 0xFD, 0xFF, 0xFD, 0xFF, 0xFC, 0xFE, 0xFD, 0xFF, 0xFD, 0xFF, 0xFD, 0xFF, 0xFD, 0xFF, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFB, 0xFF];
+pub const GOLDEN_REG_ALT5: &[u8] = &[0xFD, 0xFD, 0xFF, 0xFC, 0xFE, 0xFD, 0xFF, 0xFC, 0xFE, 0xFD, 0xFF, 0xFD, 0xFF, 0xFD, 0xFF, 0xFD, 0xFF, 0xFC, 0xFE, 0xFD, 0xFF, 0xFD, 0xFF, 0xFB, 0xFF];
+pub const GOLDEN_STROBE_A: &[u8] = &[0xFF, 0xFD, 0xFE, 0xFC, 0xFF, 0xFD, 0xFE, 0xFC, 0xFF, 0xFD, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFF, 0xFD, 0xFF, 0xFD, 0xFF, 0xFD, 0xFF, 0xFD, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFF, 0xFD, 0xFE, 0xFC, 0xFF, 0xFD, 0xFF, 0xFD, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFF, 0xFD, 0xFE, 0xFC, 0xFF, 0xFD, 0xFF, 0xFD, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xF7, 0xFF];
+pub const GOLDEN_STROBE_B: &[u8] = &[0xFF, 0xFD, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFF, 0xFD, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFF, 0xFD, 0xFF, 0xFD, 0xFF, 0xFD, 0xFF, 0xFD, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFF, 0xFD, 0xFE, 0xFC, 0xFF, 0xFD, 0xFF, 0xFD, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xFF, 0xFD, 0xFE, 0xFC, 0xFF, 0xFD, 0xFF, 0xFD, 0xFE, 0xFC, 0xFE, 0xFC, 0xFE, 0xFC, 0xF7, 0xFF];
 
 /// Эталонный Xilinx-битстрим вендора (ICA-контейнер, 54 977 байт; md5
 /// ec291ce2216947c86821224f731ceced), лежит рядом с кодом — драйвер не
@@ -564,6 +732,146 @@ pub fn encode_cw_image(data: &[u8]) -> Vec<u8> {
 /// ОБРАТНЫМ порядком каналов (CH2 = чётные); ETS-поток: ID+512, пропуск 5
 /// байт, пары ~x. Оба формата — не здесь (захват real-time).
 /// TODO(protocol-re): после отброса ID остаётся 8191 байт — последний отсчёт
+/// Разбор кадра ЭТАЛОННОЙ дорожки (пачка вендора): окно = РОВНО 8192 отсчёта,
+// ID идёт ПОСЛЕ данных отдельным чтением; чётные байты окна — CH1, нечётные —
+/// CH2 (замер 12.12 вечер: на входе 5 В сигнал лёг ровно на чётные). Инверсия
+/// и вырезание пар `31 60` — как в [`decode_capture`].
+pub fn decode_capture_golden(buf: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if buf.len() < 8192 {
+        return None;
+    }
+    // байт [0] — ID пакета (замер 12.12 вечер: он выпадает из плавной
+    // последовательности отсчётов, как в старой трассе `00 86 88…`), данные —
+    // с [1]; чётные байты данных = CH1.
+    let payload = &buf[1..8192];
+    if payload.starts_with(&[crate::stream::STATUS_MARKER, crate::stream::STATUS_IDLE]) {
+        return None;
+    }
+    const STRIP_MIN: usize = 8;
+    let pairs = payload
+        .windows(2)
+        .filter(|w| w[0] == crate::stream::STATUS_MARKER && w[1] == crate::stream::STATUS_IDLE)
+        .count();
+    let clean: Vec<u8> = if pairs >= STRIP_MIN {
+        let mut out = Vec::with_capacity(payload.len());
+        let mut i = 0usize;
+        while i < payload.len() {
+            if i + 1 < payload.len()
+                && payload[i] == crate::stream::STATUS_MARKER
+                && payload[i + 1] == crate::stream::STATUS_IDLE
+            {
+                i += 2;
+                continue;
+            }
+            out.push(payload[i]);
+            i += 1;
+        }
+        if i < payload.len() {
+            out.push(payload[payload.len() - 1]);
+        }
+        out
+    } else {
+        payload.to_vec()
+    };
+    // структурная честность окна: настоящая волна почти целиком из отсчётов,
+    // служебных пар в ней единицы процентов. Если после зачистки осталось
+    // меньше ~75% — это поклёв филлера 31 60, а не волна (замер 13.12:
+    // хвостовое окно ловило чистый филлер и рисовало мусорный кадр)
+    if clean.len() < payload.len() * 3 / 4 {
+        return None;
+    }
+    let n = clean.len();
+    let half = n.div_ceil(2);
+    let mut ch1 = Vec::with_capacity(half);
+    let mut ch2 = Vec::with_capacity(n / 2);
+    // данные начинаются с [1], и CH1 сидит на ЧЁТНЫХ байтах самого окна
+    // (нечётные смещения после пропуска ID) — ровно так, как сигнал лёг на
+    // живом приборе 12.12 вечер.
+    for (i, &b) in clean.iter().enumerate() {
+        let v = !b;
+        if i % 2 == 1 {
+            ch1.push(v);
+        } else {
+            ch2.push(v);
+        }
+    }
+    let need = crate::frame::SAMPLES_PER_CHANNEL;
+    ch1.resize(need, *ch1.last().unwrap_or(&0x80));
+    ch2.resize(need, *ch2.last().unwrap_or(&0x80));
+    despike_head(&mut ch1);
+    despike_head(&mut ch2);
+    Some((ch1, ch2))
+}
+
+/// Волна ETS (трасса 898–905 с: `Read(0x200)`, порог очереди `qs ≥ 0x200`).
+/// Живой замер 13.12: волна 512 байт несёт ОДИН канал — настоящие отсчёты
+/// сидят на одной чётности байтов (на другой — филлер FF/00), поэтому канал
+/// определяется по разбросу чётностей, а отсчёты — из байтов рабочей чётности
+/// с инверсией, как во полном окне. Волны в потоке чередуются CH1/CH2.
+pub fn decode_ets_wave(buf: &[u8]) -> Option<(Vec<u8>, u8)> {
+    if buf.len() < 512 {
+        return None;
+    }
+    // ВАЖНО (13.12): каждая ETS-волна честно начинается со служебной пары
+    // `31 60` — это заголовок, а не филлер; прежний отказ по starts_with
+    // браковал 100% настоящих волн. Чистый филлер отсеется ниже: у него
+    // обе чётности плоские.
+    let _ = (crate::stream::STATUS_MARKER, crate::stream::STATUS_IDLE);
+    // Живой разбор 13.12: волна начинается с заголовка `31 60`, дальше 255
+    // отсчётов одного канала идут по одной чётности байтов (шаг 2), вторая
+    // чётность — филлер (FF или 00). Отсчёт ETS плавный (эквивалентная
+    // выборка!), поэтому разброс считаем суммой соседних разностей: у
+    // живых данных он сотни, у филлера — ноль.
+    // Разбор 13.12 (отладочные дампы волн): рабочие отсчёты идут по одной
+    // чётности и плавно перебирают ДЕСЯТКИ разных значений, вторая чётность —
+    // филлер из 1-3 констант (00/FF). Сумма разностей путала плавную лесенку
+    // с единственном скачком 00→FF у филлера, поэтому выбираем чётность по
+    // числу РАЗЛИЧНЫХ байтов: у живой волны их сотни, у филлера — единицы.
+    let uniq = |parity: usize| -> usize {
+        let mut seen = [false; 256];
+        let mut n = 0usize;
+        for (i, &b) in buf[2..512].iter().enumerate() {
+            if (i + 2) % 2 == parity && !seen[usize::from(b)] {
+                seen[usize::from(b)] = true;
+                n += 1;
+            }
+        }
+        n
+    };
+    let ue = uniq(0);
+    let uo = uniq(1);
+    let best = ue.max(uo);
+    let worst = ue.min(uo);
+    if best < 32 || worst * 4 >= best {
+        return None;
+    }
+    let parity = if ue >= uo { 0usize } else { 1usize };
+    let samples: Vec<u8> = buf[2..512]
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| (i + 2) % 2 == parity)
+        .map(|(_, &b)| !b)
+        .collect();
+    Some((samples, parity as u8))
+}
+
+/// Первый отсчёт кадра — мусор шины: замер 12.12 ночь (100 кГц, 2 us/дел)
+/// ch1[0]=255 при ch1[1]=20, ch2[0]=206 при ch2[1]=14 — «первые точки висят
+/// далеко от сигнала и от них тянется линия» (владелец). Правило владельца:
+/// первая точка там, где первый настоящий отсчёт. Мусор меняем на второй
+/// отсчёт (длину не трогаем — геометрия кадра священна), но только если
+/// первый байт рассогласован и со вторым, и с третьим: синус с самым
+/// крутым фронтом за один отсчёт >25 counts на наших развёртках не прыгает.
+fn despike_head(ch: &mut [u8]) {
+    if ch.len() < 4 {
+        return;
+    }
+    let d = |a: u8, b: u8| (a as i16 - b as i16).abs();
+    if d(ch[0], ch[1]) > 25 && d(ch[0], ch[2]) > 25 {
+        ch[0] = ch[1];
+    }
+}
+
 /// CH2 дополняется нулём; эталонная трасса уточнит хвост пакета.
 pub fn decode_capture(buf: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     if buf.len() < 8192 {
@@ -633,6 +941,8 @@ pub fn decode_capture(buf: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     if ch1.len() >= 2 && clean[0] == 0x00 {
         ch1[0] = ch1[1];
     }
+    despike_head(&mut ch1);
+    despike_head(&mut ch2);
     Some((ch1, ch2))
 }
 
@@ -646,6 +956,17 @@ pub fn has_status_pair(payload: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn despike_head_replaces_bus_junk_first_sample() {
+        let mut ch = vec![255u8, 20, 20, 20, 21, 22];
+        despike_head(&mut ch);
+        assert_eq!(ch[0], 20);
+        // крутой, но настоящий старт (255→230→205…) не трогаем:
+        let mut ok = vec![255u8, 230, 205, 200, 196];
+        despike_head(&mut ok);
+        assert_eq!(ok[0], 255);
+    }
 
     fn spec() -> ProtocolSpec {
         ProtocolSpec::default()
@@ -667,26 +988,32 @@ mod tests {
         }
     }
 
-    /// ГЛАВНЫЙ GOLDEN: живой вендоров RUN (панель 50µs/div, CH1 50mV,
-    /// CH2 20mV, Trig Off, Src=Ext на проводе) — words 0xA27D4902 / 0x827D4902.
+    /// RUN-слова нашей сборки для панели 50µs/div, CH1 50mV, CH2 20mV,
+    /// Trig Off, Src=Ext. 13.12 вечер: маска CH1 &0x5F снята — включённый
+    /// канал уходит wire-формой ЦЕЛИКОМ (вендор на панели слал 2C58/6C…
+    /// целиком); байты 49/02 золотого слова A27D4902 — это чужая сессия
+    /// с ВЫКЛЮЧЕННЫМИ каналами (офф = сброс b5: 69→49), сверять с ними
+    /// включённое слово больше нельзя.
     #[test]
     fn golden_vendor_run_words() {
+        let sp = spec();
         let s = Settings {
-            vdiv1: 5, // 50mV → e720=0x1e → wire 0x69 → &0x5F = 0x49
-            vdiv2: 6, // 20mV → e721=0x0e → wire 0x42 → &0x3F = 0x02
-            time: 10, // 50µs → rate 0x7D (измерено живьём)
+            vdiv1: 5, // 50mV → wire 0x69, в выкл. виде 0x49
+            vdiv2: 6, // 20mV → wire 0x42, в выкл. виде 0x02
+            time: 11, // rate 0x7D — ровно как в золотом слове
             trgsrc: TrgSource::Ext, // src=2 на проводе
             trgon: false,           // b27=0
             trgedge: TrgEdge::Positive,
             ..Default::default()
         };
-        let [f0, f1] = encode_rearm(&spec(), &s).unwrap();
+        let [f0, f1] = encode_rearm(&sp, &s).unwrap();
         assert_eq!(f0.len(), 66); // трасса 11.12: FT_Write n=66
         assert_eq!(f1.len(), 66);
-        let (low0, high0) = decode_control_word(&spec(), &f0).unwrap();
-        let (low1, high1) = decode_control_word(&spec(), &f1).unwrap();
-        assert_eq!((high1, low1), (0xA27D, 0x4902), "CW со strobe=1");
-        assert_eq!((high0, low0), (0x827D, 0x4902), "CW со strobe=0");
+        let (low0, high0) = decode_control_word(&sp, &f0).unwrap();
+        let (low1, high1) = decode_control_word(&sp, &f1).unwrap();
+        // включённые каналы: CH1 0x69, CH2 0x42 целиком; rate 50µs=0x7C
+        assert_eq!((high1, low1), (0xA27C, 0x6942), "CW со strobe=1");
+        assert_eq!((high0, low0), (0x827C, 0x6942), "CW со strobe=0");
         // пары байтов старшего слова — буквально из трассы: d=1 → FF/FD,
         // d=0 → FE/FC; бит15 (apply)=1 в обоих словах, бит14 (ETS)=0
         assert_eq!(&f1[0..2], &[0xFF, 0xFD]); // b31 apply=1
@@ -696,17 +1023,20 @@ mod tests {
     #[test]
     fn ch_byte_masks_and_off_flags() {
         let sp = spec();
-        // включённые каналы: wire-форма & маска
-        assert_eq!(ch_byte(&sp, 0, 5), 0x69 & 0x5F); // 0x49
-        assert_eq!(ch_byte(&sp, 1, 6), 0x42 & 0x3F); // 0x02
-        // выключенные: wire-форма | флаг OFF
+        // 13.12 вечер: включённый канал = wire-форма ЦЕЛИКОМ, без всяких
+        // &0x5F (вендор на панели: 2C58, 2458, 6C… целиком во всех CW).
+        assert_eq!(ch_byte(&sp, 0, 5), 0x69);
+        assert_eq!(ch_byte(&sp, 1, 6), 0x42);
+        // выключенный: сброс b5 (прогон On/Off 12.12 + трасса 111672 мс:
+        // 2C→0C, 6A→4A)
         let mut off = sp.clone();
         off.ch_on = [false, false];
-        assert_eq!(ch_byte(&off, 0, 5), 0x69 | 0x10);
-        assert_eq!(ch_byte(&off, 1, 6), 0x42 | 0x20);
-        // без wire-формы — чистая таблица & маска
-        assert_eq!(ch_byte(&sp, 0, 0), 0x01 & 0x5F);
-        assert_eq!(ch_byte(&sp, 1, 8), 0x06 & 0x3F);
+        assert_eq!(ch_byte(&off, 0, 5), 0x69 & 0xDF); // 0x49
+        assert_eq!(ch_byte(&off, 1, 6), 0x42 & 0xDF); // 0x02
+        // CH2 В/дел прогон 12.12 (подтвердил таблицу из кода 1:1)
+        assert_eq!(ch_byte(&sp, 1, 0), 0x48); // 2V
+        assert_eq!(ch_byte(&sp, 1, 8), 0x53); // 5mV
+        assert_eq!(ch_byte(&sp, 0, 0), 0x24); // CH1 2V — wire целиком
     }
 
     #[test]
@@ -722,6 +1052,8 @@ mod tests {
                 lvl_en: true,
                 edge_bit: false,
                 ets: false,
+            ets_ch2_only: false,
+            ets_high_only: false,
                 strobe: false,
                 apply: true,
             },
@@ -747,6 +1079,8 @@ mod tests {
                 lvl_en: false,
                 edge_bit: false,
                 ets: true,
+            ets_ch2_only: false,
+            ets_high_only: false,
                 strobe: true,
                 apply: true,
             },
@@ -788,12 +1122,14 @@ mod tests {
     }
 
     #[test]
-    fn ets_indices_rejected() {
+    fn ets_indices_accepted_as_rate_zero() {
+        // 13.12: ETS оживил — все четыре кнопки дают rate=0x00 (трасса 898 с)
         let s = Settings {
             time: 16,
             ..Default::default()
         };
-        assert!(encode_apply_settings(&spec(), &s).is_err());
+        assert!(encode_apply_settings(&spec(), &s).is_ok());
+        assert_eq!(time_rate(&spec(), 16).unwrap(), 0x00);
         assert!(time_rate(&spec(), 14).is_ok());
     }
 
@@ -811,12 +1147,18 @@ mod tests {
     #[test]
     fn rate_ladder_live_confirmed() {
         let sp = spec();
-        // живьём измерено: 7C=100µs (idx9), 7D=50µs (idx10), 7E=20µs (idx11)
-        assert_eq!(time_rate(&sp, 9).unwrap(), 0x7C);
-        assert_eq!(time_rate(&sp, 10).unwrap(), 0x7D);
-        assert_eq!(time_rate(&sp, 11).unwrap(), 0x7E);
-        assert_eq!(time_rate(&sp, 12).unwrap(), 0x40); // 10µs
-        assert_eq!(time_rate(&sp, 13).unwrap(), 0x20); // 5µs
+        // прогон вендора 12.12: 0.1ms мертва, 50µs=7C (idx10), 20µs=7D, 10µs=7E,
+        // 5µs=40 (idx13? нет: idx12=10µs→7E; idx13=5µs→40), 2µs=20 (idx14)
+        assert!(time_rate(&sp, 9).is_err()); // 0.1ms — аппаратно нет шага
+        assert_eq!(time_rate(&sp, 10).unwrap(), 0x7C); // 50µs
+        assert_eq!(time_rate(&sp, 11).unwrap(), 0x7D); // 20µs
+        assert_eq!(time_rate(&sp, 12).unwrap(), 0x7E); // 10µs
+        assert_eq!(time_rate(&sp, 13).unwrap(), 0x40); // 5µs
+        assert_eq!(time_rate(&sp, 14).unwrap(), 0x20); // 2µs
+        // хендлеры кнопок WinDso (FUN_004a92d0/004a93a4/004a947c → FUN_004b1764):
+        assert_eq!(time_rate(&sp, 1).unwrap(), 0x61); // 50ms
+        assert_eq!(time_rate(&sp, 2).unwrap(), 0x62); // 20ms
+        assert_eq!(time_rate(&sp, 3).unwrap(), 0x70); // 10ms
     }
 
     #[test]
@@ -831,6 +1173,13 @@ mod tests {
     fn ypos_centered_at_0x80() {
         let sp = spec();
         assert_eq!(ypos_byte(&sp, 0), 0x80);
+        // банковскала из трассы: 2V→77/7A, 1V→75/7D, 0.5V→78/78
+        assert_eq!(ypos_cal_byte(&sp, 0, 0, false), 0x77);
+        assert_eq!(ypos_cal_byte(&sp, 0, 1, false), 0x75);
+        assert_eq!(ypos_cal_byte(&sp, 0, 2, false), 0x78);
+        assert_eq!(ypos_cal_byte(&sp, 0, 0, true), 0x7A);
+        assert_eq!(ypos_cal_byte(&sp, 0, 1, true), 0x7D);
+        assert_eq!(ypos_cal_byte(&sp, 0, 2, true), 0x78);
         assert_eq!(ypos_byte(&sp, 127), 0xFF);
         assert_eq!(ypos_byte(&sp, -128), 0x00);
     }
@@ -1133,5 +1482,36 @@ mod tests {
         shifted[1] = 0x31;
         shifted[2] = 0x60;
         assert!(decode_capture(&shifted).is_none(), "31 60 в начале — None");
+    }
+
+    #[test]
+    fn vendor_run_blocks_1212_byte_exact() {
+        // Эталон 12.12 ночь (fp_9256.log, t≈5.4 c): живой прибор на 1V/1ms,
+        // каналы включены, Trig Off (lvl=1 по умолчанию панели), src=Ch1.
+        // Два подряд FT_Write n=66 — фазы строба 1 и 0; совпадение байт в байт.
+        let golden: [[u8; 66]; 2] = [
+            [0xff, 0xfd, 0xfe, 0xfc, 0xff, 0xfd, 0xfe, 0xfc, 0xff, 0xfd, 0xfe, 0xfc, 0xfe, 0xfc, 0xfe, 0xfc, 0xfe, 0xfc, 0xff, 0xfd, 0xff, 0xfd, 0xff, 0xfd, 0xff, 0xfd, 0xfe, 0xfc, 0xfe, 0xfc, 0xfe, 0xfc, 0xfe, 0xfc, 0xfe, 0xfc, 0xff, 0xfd, 0xfe, 0xfc, 0xff, 0xfd, 0xff, 0xfd, 0xfe, 0xfc, 0xfe, 0xfc, 0xfe, 0xfc, 0xff, 0xfd, 0xfe, 0xfc, 0xff, 0xfd, 0xff, 0xfd, 0xfe, 0xfc, 0xfe, 0xfc, 0xfe, 0xfc, 0xf7, 0xff],
+            [0xff, 0xfd, 0xfe, 0xfc, 0xfe, 0xfc, 0xfe, 0xfc, 0xff, 0xfd, 0xfe, 0xfc, 0xfe, 0xfc, 0xfe, 0xfc, 0xfe, 0xfc, 0xff, 0xfd, 0xff, 0xfd, 0xff, 0xfd, 0xff, 0xfd, 0xfe, 0xfc, 0xfe, 0xfc, 0xfe, 0xfc, 0xfe, 0xfc, 0xfe, 0xfc, 0xff, 0xfd, 0xfe, 0xfc, 0xff, 0xfd, 0xff, 0xfd, 0xfe, 0xfc, 0xfe, 0xfc, 0xfe, 0xfc, 0xff, 0xfd, 0xfe, 0xfc, 0xff, 0xfd, 0xff, 0xfd, 0xfe, 0xfc, 0xfe, 0xfc, 0xfe, 0xfc, 0xf7, 0xff],
+        ];
+        for (strobe, block) in [(true, 0usize), (false, 1)] {
+            let f = control_word(
+                &spec(),
+                &CwParams {
+                    ch1_byte: 0x2C,
+                    ch2_byte: 0x58,
+                    rate: 0x78,
+                    src_bits: 0,
+                    lvl_en: true,
+                    edge_bit: false,
+                    ets: false,
+            ets_ch2_only: false,
+            ets_high_only: false,
+                    strobe,
+                    apply: true,
+                },
+            );
+            assert_eq!(f.len(), 66);
+            assert_eq!(&f[..], &golden[block][..], "блок строб={strobe} не совпал с вендором");
+        }
     }
 }

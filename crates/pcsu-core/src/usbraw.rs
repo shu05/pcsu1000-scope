@@ -14,7 +14,10 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
-use crate::{Error, Result};
+use crate::{
+    ftdi::log,
+    Error, Result,
+};
 
 #[cfg(feature = "usb")]
 use libftd2xx::FtdiCommon;
@@ -157,10 +160,26 @@ impl RawLink {
             {
                 let _ = handle.detach_kernel_driver(IFACE);
             }
+            // 13.12 ночь, правило владельца «повис не прибор, что-то в ОС»:
+            // после перетыкания/переподключения в другой порт pipe bulk OUT
+            // мёртв, даже когда конфигурация «активна» — ядро/xhci с клоном
+            // GBM оставляют данные без хода, и любой write висит до таймаута.
+            // Лечится только ПРИНУДИТЕЛЬНЫМ переустановлением конфигурации
+            // (вендорский D2XX FT_OpenEx делает это внутри, наш raw-бэкенд
+            // обязан делать явно). Замер: голая запись до — висит, сразу
+            // после set_configuration(1) — проходит за нули. Держим безусловно
+            // при каждом открытии; halt с обоих EP снимаем на всякий случай.
+            if let Err(e) = handle.set_active_configuration(1) {
+                log(format!(
+                    "usbraw: принудительная конфигурация 1 вернула {e} — пробуем дальше"
+                ));
+            }
             if let Err(e) = handle.claim_interface(IFACE) {
                 let _ = up_tx.send(Err(Error::Usb(format!("claim_interface: {e}"))));
                 return;
             }
+            let _ = handle.clear_halt(EP_IN);
+            let _ = handle.clear_halt(EP_OUT);
             let _ = up_tx.send(Ok(Vec::new())); // рукопожатие: канал открыт
 
             let mut tmp = vec![0u8; 4096];
@@ -561,7 +580,11 @@ impl Usb {
             )
             .map_err(crate::ftdi::map_err),
             Self::Raw(l) => {
-                let value = ((mask as u16) & 0xff) | if on { 0x8000 } else { 0 };
+                // 13.12: настоящий контракт FTDI SIO_SET_BITMODE (0x0B):
+                // wValue = маска | (вкл<<8). Наш 0x8000 клон GBM не включал
+                // бит-бэнг вовсе — загрузка образа упиралась в FIFO-режим и
+                // вешала канал (замер pyusb: с 0x0107 инициализация идёт).
+                let value = ((mask as u16) & 0xff) | if on { 0x0100 } else { 0 };
                 l.req(0x0B, value);
                 Ok(())
             }

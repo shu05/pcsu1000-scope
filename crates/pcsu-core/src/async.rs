@@ -11,13 +11,33 @@ use crate::Result;
 
 pub struct AsyncDevice {
     inner: Arc<Mutex<Box<dyn Device>>>,
+    /// «в очереди команда панели» — выставляется ДО блокировки mutex, чтобы
+    /// захват внутри замка мог сдаться и отпустить замок. Владелец 13.12:
+    /// «родная программа не виснет никогда, кнопки можно давить без ограничений».
+    cmd: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AsyncDevice {
     pub fn new(dev: Box<dyn Device>) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(dev)),
+        let flag: Arc<std::sync::atomic::AtomicBool> =
+            Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let inner = Arc::new(Mutex::new(dev));
+        // прикрутить флаг драйверу: гонка за mutex на старте тривиальна
+        {
+            let inner2 = Arc::clone(&inner);
+            let flag2 = Arc::clone(&flag);
+            std::thread::spawn(move || {
+                if let Ok(mut d) = inner2.lock() {
+                    d.attach_cmd(flag2);
+                }
+            });
         }
+        Self { inner, cmd: flag }
+    }
+
+    /// пометить, что панель чего-то ждёт — долгий захват прервётся сам
+    fn ping(&self) {
+        self.cmd.store(true, std::sync::atomic::Ordering::Release);
     }
 
     async fn block<F, T>(&self, f: F) -> Result<T>
@@ -78,6 +98,7 @@ impl AsyncDevice {
     }
 
     pub async fn apply_settings(&self, s: Settings) -> Result<Settings> {
+        self.ping();
         self.block(move |d| d.apply_settings(&s).map(|_| d.settings())).await
     }
 
@@ -98,14 +119,17 @@ impl AsyncDevice {
     }
 
     pub async fn run(&self) -> Result<()> {
+        self.ping();
         self.block(|d| d.run()).await
     }
 
     pub async fn stop(&self) -> Result<()> {
+        self.ping();
         self.block(|d| d.stop()).await
     }
 
     pub async fn single(&self) -> Result<()> {
+        self.ping();
         self.block(|d| d.single()).await
     }
 
