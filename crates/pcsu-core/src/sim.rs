@@ -66,12 +66,14 @@ impl SimDevice {
         // TODO(protocol-re): полный размах АЦП на реальном приборе приходит в
         // buffer[1]; модель = 8 делений по текущему V/div CH1.
         let full_scale_mv = VDIV_MV_PER_DIV[self.settings.vdiv1 as usize] * 8.0;
+        let full_scale_ch2_mv = VDIV_MV_PER_DIV[self.settings.vdiv2 as usize] * 8.0;
         // TODO(protocol-re): направление YPosition→GND level уточнить по живому
         // кадру; модель: ground = 128 + ypos.
         let ground_level = 128.0 + f64::from(self.settings.ypos1);
         FrameMeta {
             sample_rate_hz,
             full_scale_mv,
+            full_scale_ch2_mv,
             ground_level,
         }
     }
@@ -182,6 +184,7 @@ impl SimDevice {
             seq,
             sample_rate_hz: meta.sample_rate_hz,
             full_scale_mv: meta.full_scale_mv,
+            full_scale_ch2_mv: meta.full_scale_ch2_mv,
             ground_level: meta.ground_level,
             trigger_index: TRIGGER_SAMPLE_INDEX,
             ch1: ch1.clone(),

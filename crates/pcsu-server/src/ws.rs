@@ -72,10 +72,24 @@ pub async fn acquisition_loop(app: Arc<Shared>) {
         let st = app.state_now();
         match st {
             RunState::Stopped => {
+                if let Some(dev) = app.dev.clone() {
+                    // поток остановлен — команды снова идут прямо на шину
+                    dev.set_streaming(false);
+                }
                 app.wake.notified().await;
             }
             RunState::Running | RunState::Single => {
                 let dev = app.dev.clone().unwrap();
+                dev.set_streaming(true);
+                // Очередь команд как у вендора: всё, что накопилось от панели,
+                // уходит СЕЙЧАС — на границе волны, по одной пачке за раз.
+                // read_frame ниже начнёт новую волну уже с новыми настройками.
+                if let Err(e) = dev.drain_cmds().await {
+                    pcsu_core::ftdi::note(format_args!(
+                        "поток: команда из очереди не прошла: {}",
+                        e.reason()
+                    ));
+                }
                 // 8 с: две волны с запасом (на 100 ms/div волна до ~2,8 с).
                 // Больше нельзя: capture_once держит замок прибора, а под
                 // ним копятся кнопки; при молчании ПЛИс 8 с — отдавать замок

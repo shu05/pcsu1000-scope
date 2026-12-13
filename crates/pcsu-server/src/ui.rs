@@ -126,7 +126,7 @@ impl UiState {
         }
         set!(active_ch, |x: &Value| x.as_u64().map(|u| u.min(1) as u8));
         if let Some(h) = obj.get("hz").and_then(Value::as_f64) {
-            let h = clamp_f(h, 1.0, 1000.0);
+            let h = clamp_f(h, 0.01, 100.0);
             if (self.hz - h).abs() > f64::EPSILON {
                 self.hz = h;
                 changed = true;
@@ -134,8 +134,8 @@ impl UiState {
         }
         if let Some(arr) = obj.get("vz").and_then(Value::as_array).filter(|a| a.len() == 2) {
             let n = [
-                arr[0].as_f64().map(|x| clamp_f(x, 1.0, 1000.0)).unwrap_or(self.vz[0]),
-                arr[1].as_f64().map(|x| clamp_f(x, 1.0, 1000.0)).unwrap_or(self.vz[1]),
+                arr[0].as_f64().map(|x| clamp_f(x, 0.01, 100.0)).unwrap_or(self.vz[0]),
+                arr[1].as_f64().map(|x| clamp_f(x, 0.01, 100.0)).unwrap_or(self.vz[1]),
             ];
             if self.vz != n {
                 self.vz = n;
@@ -290,10 +290,12 @@ mod tests {
         let mut u = UiState::new();
         assert!(u.patch(&json!({"mode": 1, "hz": 5000, "posv": [99.0, -99.0]})));
         assert_eq!(u.mode, 1);
-        assert!((u.hz - 1000.0).abs() < f64::EPSILON);
+        assert!((u.hz - 100.0).abs() < f64::EPSILON);   // 5000 режется потолком 100 (влад. 13.12)
         assert_eq!(u.posv, [8.0, -8.0]);
         // повтор того же патча — изменений нет
-        assert!(!u.patch(&json!({"mode": 1, "hz": 1000, "posv": [8.0, -8.0]})));
+        assert!(!u.patch(&json!({"mode": 1, "hz": 100, "posv": [8.0, -8.0]})));
+        assert!(u.patch(&json!({"hz": 0.001})));          // ползёт вниз
+        assert!((u.hz - 0.01).abs() < f64::EPSILON);     // но не ниже ×0.01
     }
 
     #[test]

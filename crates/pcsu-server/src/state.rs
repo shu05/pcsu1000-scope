@@ -95,7 +95,22 @@ impl Shared {
             dev: dev.map(Arc::new),
             offline_error,
             info: None,
-            settings: Mutex::new(Settings::default()),
+            // Старт = базис драйвера, а не либеральные дефолты: ПЛИС после
+            // прошивки живёт словом build_settings(PANEL_DEFAULT_*), и панель
+            // обязана показывать то же, иначе враньё с первой секунды
+            // (13.12: панель рисовала 0.5 В/дел при работающем 1 В/дел).
+            settings: Mutex::new({
+                let mut s = pcsu_core::protocol::build_settings(
+                    pcsu_core::protocol::PANEL_DEFAULT_VDIV,
+                    pcsu_core::protocol::PANEL_DEFAULT_TIME,
+                    pcsu_core::config::TrgSource::Ch1,
+                );
+                // reg0=0 из трассы — это МИНИМУМ уровня, а не центр: при старте
+                // триггер не видит сигнала и фазы кадров сыплются (13.12 вечер,
+                // «полосатый блок» на базовом экране). Центр шкалы = 127.
+                s.trglevel = 127;
+                s
+            }),
             state: Mutex::new(RunState::Stopped),
             last_frame: Mutex::new(None),
             bus,
@@ -129,14 +144,16 @@ impl Shared {
     }
 
     /// Сериализовать кадр в бинарный WS-конверт:
-    /// `[u8 magic/version=0x50][u32 seq][f32 fs_hz][f32 full_scale_mv]
-    /// [i16 ground][u8 flags(bit0=ETS)][u8 nch=2][ch1..4096][ch2..4096]`, LE.
+    /// `[u8 magic/version=0x51][u32 seq][f32 fs_hz][f32 full_scale_mv]
+    /// [f32 full_scale_ch2_mv][i16 ground][u8 flags(bit0=ETS)][u8 nch=2]
+    /// [ch1..4096][ch2..4096]`, LE. С 13.12 у каждого канала своя шкала.
     pub fn encode_binary(frame: &Frame, ets: bool) -> Vec<u8> {
         let mut out = Vec::with_capacity(17 + frame.ch1.len() + frame.ch2.len());
-        out.push(0x50); // магический байт/версия контракта
+        out.push(0x51); // магический байт/версия контракта
         out.extend_from_slice(&(frame.seq as u32).to_le_bytes());
         out.extend_from_slice(&(frame.sample_rate_hz as f32).to_le_bytes());
         out.extend_from_slice(&(frame.full_scale_mv as f32).to_le_bytes());
+        out.extend_from_slice(&(frame.full_scale_ch2_mv as f32).to_le_bytes());
         let g = (frame.ground_level.round().clamp(i16::MIN as f64, i16::MAX as f64)) as i16;
         out.extend_from_slice(&g.to_le_bytes());
         out.push(if ets { 1 } else { 0 });
@@ -189,6 +206,7 @@ impl Shared {
         if let Some(m) = meta {
             v["sample_rate_hz"] = serde_json::json!(m.sample_rate_hz);
             v["full_scale_mv"] = serde_json::json!(m.full_scale_mv);
+            v["full_scale_ch2_mv"] = serde_json::json!(m.full_scale_ch2_mv);
             v["ground_level"] = serde_json::json!(m.ground_level);
         }
         v
@@ -201,6 +219,7 @@ impl Shared {
             "seq": frame.seq,
             "sample_rate_hz": frame.sample_rate_hz,
             "full_scale_mv": frame.full_scale_mv,
+            "full_scale_ch2_mv": frame.full_scale_ch2_mv,
             "ground_level": frame.ground_level,
             "trigger_index": frame.trigger_index,
             "samples": frame.ch1.len(),

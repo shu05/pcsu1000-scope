@@ -1,5 +1,5 @@
 /* PCSU1000 — клиент веб-осциллографа. Vanilla JS, без CDN.
-   Транспорт: бинарные WS-конверты [0x50][u32 seq][f32 fs][f32 fsmv][i16 gnd]
+   Транспорт: бинарные WS-конверты [0x51][u32 seq][f32 fs][f32 fsmv1][f32 fsmv2][i16 gnd]
    [u8 flags][u8 nch][ch1..4096][ch2..4096] LE; рендер по requestAnimationFrame,
    децимация min/max по столбцам канваса. */
 "use strict";
@@ -119,18 +119,19 @@ function wsConnect(){
   const ws = new WebSocket(proto + "://" + location.host + "/ws"); // без хардкода порта
   ws.binaryType = "arraybuffer";
   ws.onmessage = (ev) => {
-    const ab = ev.data; if(!(ab instanceof ArrayBuffer) || ab.byteLength < 17) return;
+    const ab = ev.data; if(!(ab instanceof ArrayBuffer) || ab.byteLength < 21) return;
     const dv = new DataView(ab);
-    if(dv.getUint8(0) !== 0x50) return; // версия/магия контракта
+    if(dv.getUint8(0) !== 0x51) return; // версия/магия контракта (с 13.12 — две шкалы)
     frame = {
       seq: dv.getUint32(1, true),
       fs: dv.getFloat32(5, true),
-      fsmv: dv.getFloat32(9, true),
-      gnd: dv.getInt16(13, true),
-      flags: dv.getUint8(15),
-      nch: dv.getUint8(16),
+      fsmv: dv.getFloat32(9, true),      // полный масштаб CH1, мВ
+      fsmv2: dv.getFloat32(13, true),    // полный масштаб CH2, мВ (13.12: у каналов свои шкалы)
+      gnd: dv.getInt16(17, true),
+      flags: dv.getUint8(19),
+      nch: dv.getUint8(20),
     };
-    const u8 = new Uint8Array(ab, 17);
+    const u8 = new Uint8Array(ab, 21);
     fbuf.ch1.set(u8.subarray(0, NPTS));
     fbuf.ch2.set(u8.subarray(NPTS, NPTS*2));
     frameAt = performance.now();
@@ -141,7 +142,9 @@ function wsConnect(){
 
 // ---------- координаты ----------
 // цифровой зум поверх настроек прибора: независимый по каждой оси
-const ZOOM_STEPS = [1,2,5,10,20,50,100,200,500,1000];
+// Владелец 13.12: зум должен и уменьшать в 100 раз, и увеличивать в 100
+// раз — лестница симметрична вокруг ×1, верх отобран на 100 (ручной ввод 0.01..100).
+const ZOOM_STEPS = [0.01,0.02,0.05,0.1,0.2,0.5,1,2,5,10,20,50,100];
 ui.hz = 1; ui.vz = [1,1]; ui.vPanPx = [0,0]; ui.pan = null; ui.panCh = 0; ui.panMode = "chan";
 ui.posV = [0,0];   // Position как вольты смещения трассы
 ui.vShiftPx = 0;   // общий вертикальный скролл всего окна — ПИКСЕЛИ, обе трассы одинаково
@@ -195,15 +198,39 @@ function setVShiftVolts(v){
   const px=-v/effVPerDiv(ui.activeCh)*ppdY;
   ui.vShiftPx=Math.max(-H,Math.min(H,px));
 }
+// SA/SPECTRO: тот же пиксельный скролл читаем в ДЕЦИБЕЛАХ вертикальной
+// шкалы (жалоба владельца 13.12: в SA Vert shift не делал ничего). Плюс =
+// содержимое выше — знак тот же, что у вольтов. REF на экране едет вместе
+// с картинкой (effRef), автоподстройка по-прежнему рулит самим sa.ref.
+function vShiftDb(){ return -ui.vShiftPx * dbDiv() / ppdY; }
+function setVShiftDb(v){
+  const px=-v/dbDiv()*ppdY;
+  ui.vShiftPx=Math.max(-H,Math.min(H,px));
+}
+function setVShiftVal(v){ if(ui.mode==="scope") setVShiftVolts(v); else setVShiftDb(v); }
+function effRef(){ return sa.ref + vShiftDb(); }
+function parseDbDiv(str){                      // SA-поление: "10" | "10dB" | "3div" | "150px"
+  const t=String(str).trim().toLowerCase().replace(",",".");
+  const m=t.match(/^([-+]?[\d.]+)\s*(db|div|px)?$/); if(!m) return NaN;
+  const v=parseFloat(m[1]); if(!isFinite(v)) return NaN;
+  const u=m[2]||"db";
+  if(u==="div") return v*dbDiv();
+  if(u==="px") return -v*dbDiv()/ppdY;
+  return v;
+}
 function refreshVshiftUI(){
-  const limMv=Math.round(10*effVPerDiv(ui.activeCh)*1000);   // ±10 делений шкалы
-  const v=vShiftVolts();
-  const sl=$("rng-vshift"); sl.min=String(-limMv); sl.max=String(limMv);
-  sl.step=String(Math.max(1,Math.round(limMv/500)));
+  const saMode = ui.mode!=="scope";
+  const v = saMode ? vShiftDb() : vShiftVolts();
+  // SA: лимит весь экран по dB-шкале; scope: ±10 делений вертикальной шкалы
+  const lim = saMode ? DIVY*dbDiv() : 10*effVPerDiv(ui.activeCh);
+  const limU=Math.round(lim*1000);
+  const sl=$("rng-vshift"); sl.min=String(-limU); sl.max=String(limU);
+  sl.step=String(Math.max(1,Math.round(limU/500)));
   sl.value=String(Math.round(v*1000));
-  $("ro-vshift").textContent=fmtV(v);
+  const txt = saMode ? v.toFixed(1)+" dB" : fmtV(v);
+  $("ro-vshift").textContent=txt;
   if(document.activeElement!==$("in-vshift"))
-    $("in-vshift").value = v ? fmtV(v) : "";
+    $("in-vshift").value = v ? txt : "";
 }
 function parseVoltsDiv(str){        // "120mV" | "0.5V" | "3div" | "150px"
   const t=String(str).trim().toLowerCase().replace(",",".");
@@ -225,12 +252,15 @@ function effTPerDiv(){ return (NPTS / fsNom()) / DIVX / ui.hz; }
 // Position — ЭКРАННОЕ смещение в вольтах: ±5 делений текущей шкалы в любую
 // сторону, независимо от V/div и зума. Регистру прибора достаётся лишь
 // урезанная копия в counts (сам он данные не двигает — проверено).
-function voltsPerCount(){ return (frame ? frame.fsmv : 1000) / 256 / 1000; }
+// Шкала КАНАЛА: раньше оба канала делили шкалу CH1, и выбор 2 В/дел на CH1
+// раздувал трассу CH2 вдвое (вечер 13.12). ch=0/1 → мВ/отсчёт своего канала.
+function fsmvOf(ch){ return frame ? (ch===1 ? (frame.fsmv2 ?? frame.fsmv) : frame.fsmv) : 1000; }
+function voltsPerCount(ch){ return (ch===undefined ? ui.activeCh : ch)===1 ? fsmvOf(1)/256/1000 : fsmvOf(0)/256/1000; }
 function trigSrcCh(){ return cfg.trgsrc === 2 ? 0 : cfg.trgsrc; }   // EXT рисуем по шкале CH1
 function fmtVolt(v){ return Math.abs(v) < 0.095 ? (v*1000).toFixed(0)+" mV" : v.toFixed(3)+" V"; }
 function trigLevelInfo(){
   const gnd = frame ? frame.gnd : 128;
-  const volts = (cfg.trglevel - gnd) * voltsPerCount();
+  const volts = (cfg.trglevel - gnd) * voltsPerCount(trigSrcCh());
   let divs = null;
   if(frame) divs = (H/2 - countsToY(cfg.trglevel, trigSrcCh())) / ppdY; // над серединой сетки
   return {volts, divs};
@@ -256,7 +286,7 @@ function setLevelFromText(e){                        // «-0.2V», «-50mV» и�
   if(/дел|div/i.test(raw)){                          // деления над серединой сетки — как показывает подпись
     c = yToCounts(H/2 - t/vpd*ppdY, ch);
   } else {                                           // вольты относительно земли
-    c = (frame?frame.gnd:119) + t/voltsPerCount();
+    c = (frame?frame.gnd:119) + t/voltsPerCount(trigSrcCh());
   }
   c=Math.max(0,Math.min(254,Math.round(c)));
   cfg.trglevel=c; $("trglevel").value=String(c); patchCfg({trglevel:c}); trigLevelLabel();
@@ -270,17 +300,19 @@ function setPosFromText(ev,ch){                 // ручной ввод поз�
   ui.posV[ch]=Math.max(-lim, Math.min(lim, v)); syncPosRegs(); syncPanel();
   patchCfg(ch ? {ypos2:cfg.ypos2} : {ypos1:cfg.ypos1});
 }
+// «×0.2» на кнопке зума = уменьшение в 5 раз: показываем обратный множитель кругло
+function invZoom(hz){ const q=1/hz; return q>=10? String(Math.round(q)) : String(Math.round(q*100)/100); }
 function setZin(id,v){ const el=$(id); if(el && document.activeElement!==el) el.value="×"+v; }
 function zoomFromText(e,axis){                       // «8» или «×8» — точный коэффициент зума
   const m=/[×x]?\s*([\d.,]+)/i.exec(String(e.target.value).replace(/,/g,"."));
   const v=m?parseFloat(m[1]):NaN;
-  if(!(Number.isFinite(v)&&v>=1&&v<=1000)){ e.target.classList.add("bad"); setTimeout(()=>e.target.classList.remove("bad"),900);
+  if(!(Number.isFinite(v)&&v>=0.01&&v<=100)){ e.target.classList.add("bad"); setTimeout(()=>e.target.classList.remove("bad"),900);
     setZin(e.target.id, axis==="h"?ui.hz:ui.vz[axis==="v0"?0:1]); return; }
   if(axis==="h") ui.hz=v; else ui.vz[axis==="v0"?0:1]=v;
   syncPanel(); refreshShiftUI();
 }
-function syncPosRegs(){ cfg.ypos1 = Math.max(-128, Math.min(127, Math.round(ui.posV[0] / voltsPerCount())));
-  cfg.ypos2 = Math.max(-128, Math.min(127, Math.round(ui.posV[1] / voltsPerCount()))); }
+function syncPosRegs(){ cfg.ypos1 = Math.max(-128, Math.min(127, Math.round(ui.posV[0] / voltsPerCount(0))));
+  cfg.ypos2 = Math.max(-128, Math.min(127, Math.round(ui.posV[1] / voltsPerCount(1)))); }
 function effVPerDiv(ch){ return VDIV_MV[cfg["vdiv"+(ch+1)]] / 1000 / ui.vz[ch]; }
 function nToX(n){ // отсчёт → пиксель (центр = точка триггера минус сдвиг окна)
   const t = (n - TRIG_IDX) / fsNom() - ui.shiftN / fsNom();
@@ -294,7 +326,7 @@ function xToN(x){
 // POS-регистр прибора на нашем образе данные НЕ сдвигает (замерено: gnd и
 // отсчёты при ypos ±100 не меняются ни на LSB) — POS у вендора экранный,
 // поэтому сдвиг делаем здесь: +ypos = трасса выше, масштаб в ADC-counts.
-function pxPerCount(chIdx){ return frame.fsmv / 256 / 1000 / effVPerDiv(chIdx) * ppdY; }
+function pxPerCount(chIdx){ return fsmvOf(chIdx) / 256 / 1000 / effVPerDiv(chIdx) * ppdY; }
 function countsToY(c, chIdx){ // counts → пиксель по масштабу канала (с зумом и паном)
   const k = pxPerCount(chIdx);
   return H/2 - (c - frame.gnd) * k + ui.vPanPx[chIdx] + posOffPx(chIdx);
@@ -381,7 +413,7 @@ function measure(counts, fs, trigLevel){
 function recomputeMeasurements(){
   const counts = ui.activeCh===0 ? fbuf.ch1 : fbuf.ch2;
   const raw = measure(counts, fsTrue(), cfg.trglevel);
-  const k = (c)=> (c - frame.gnd) * frame.fsmv / 256 / 1000; // counts → вольты
+  const k = (c)=> (c - frame.gnd) * fsmvOf(ui.activeCh) / 256 / 1000; // counts → вольты своей шкалы
   ui.mvals = { ...raw,
     vmaxV:k(raw.vmax), vminV:k(raw.vmin), vppV:k(raw.vpp), vmeanV:k(raw.vmean),
     vrmsV:k(raw.vrms), edges:raw.edges.map(e=>({...e, x:nToX(e.t)})) };
@@ -464,10 +496,10 @@ function drawCornerReadouts(){
   ctx.font="11px monospace"; ctx.fillStyle="#8b949e";
   const tl = TIME_LABELS[cfg.time] + (cfg.time>=ETS_FROM?" ETS":"")
     + "  →  " + fmtS(effTPerDiv()) + "/дел";   // кнопка + ДЕЙСТВИТЕЛЬНАЯ цена клетки
-  const zoomT = ui.hz>1 ? "  (зум ÷"+ui.hz+")" : "";
+  const zoomT = ui.hz>1 ? "  (зум ÷"+ui.hz+")" : ui.hz<1 ? "  (зум ×"+invZoom(ui.hz)+")" : "";
   ctx.fillText("TIME/DIV " + tl + zoomT + "   shift "+ui.shiftN, 8, 14);
   ctx.textAlign="right"; ctx.fillText("fs " + (frame?fmtHz(fsTrue()):"—"), W-8, 14); ctx.textAlign="left";
-  const zt=ch=>ui.vz[ch]>1?(" ×"+ui.vz[ch]+" → "+fmtV(effVPerDiv(ch))+"/div"):"";
+  const zt=ch=>ui.vz[ch]!==1?(" ×"+ui.vz[ch]+" → "+fmtV(effVPerDiv(ch))+"/div"):"";
   ctx.fillStyle=COL.ch1; ctx.fillText("CH1 "+VDIV_LABELS[cfg.vdiv1]+"/div "+COUP_LABELS[cfg.coup1]+zt(0), 8, H-6);
   ctx.fillStyle=COL.ch2; ctx.textAlign="right";
   ctx.fillText("CH2 "+VDIV_LABELS[cfg.vdiv2]+"/div "+COUP_LABELS[cfg.coup2]+zt(1), W-8, H-6); ctx.textAlign="left";
@@ -573,7 +605,7 @@ function drawDivLabels(){
   }
   for(let j=0;j<=DIVY;j++){
     const y=j*ppdY; if(y<10||y>H-14) continue;
-    const v=(yToCounts(y,ui.activeCh)-frame.gnd)*frame.fsmv/256/1000;
+    const v=(yToCounts(y,ui.activeCh)-frame.gnd)*fsmvOf(ui.activeCh)/256/1000;
     ctx.fillText(fmtV(v),3,y-3);
   }
   ctx.restore();
@@ -606,10 +638,10 @@ function drawCursors(){
     const dt=Math.abs(t2-t1), inv=dt>0?1/dt:NaN;
     ctx.fillStyle="#e6edf3";
     ctx.fillText("Δt="+fmtS(dt)+"  1/Δt="+fmtHz(inv), Math.min(W-260,(x1+x2)/2-60), 40);
-    const dvV=(c.y1-c.y2)*frame.fsmv/256/1000;
+    const dvV=(c.y1-c.y2)*fsmvOf(ui.activeCh)/256/1000;
     // подписи линеек — в единицах вертикальной шкалы (вольты относительно земли),
     // не в сырых counts АЦП (12.12, просьба владельца)
-    const vy1=(c.y1-frame.gnd)*frame.fsmv/256/1000, vy2=(c.y2-frame.gnd)*frame.fsmv/256/1000;
+    const vy1=(c.y1-frame.gnd)*fsmvOf(ui.activeCh)/256/1000, vy2=(c.y2-frame.gnd)*fsmvOf(ui.activeCh)/256/1000;
     // каждая подпись — у своей линейки (12.12: «переставить на вторую линейку»),
     // ΔV — между линейками, как в SA/spectro
     ctx.fillText("Y1 "+fmtV(vy1), W-150, y1-4>12?y1-4:y1+26);
@@ -700,10 +732,15 @@ function windowCoef(kind){
 }
 function dbUnit(dbuV){                           // dBµV → выбранная единица
   if(sa.unit===0) return dbuV;
-  const fsRmsUv = frame.fsmv*1000/Math.SQRT2;   // 0 dBFS = синус полной шкалы (RMS)
+  const fsRmsUv = fsmvOf(ui.activeCh)*1000/Math.SQRT2;   // 0 dBFS по шкале канала
   return dbuV - 20*Math.log10(Math.max(1e-9, fsRmsUv));
 }
 function fmtDb(d){ return isFinite(d)? d.toFixed(1)+" "+SA_UNITS[sa.unit] : "—"; }
+// Верхняя граница REF по физике шкалы: dBµV — полный масштаб ±8 В (RMS
+// синуса ≈135 дБмкВ) + запас; dBFS — около нуля по определению. Прежний
+// жёсткий потолок 80 дБмкВ резал авторежим на больших сигналах: пик 122
+// дБмкВ упирался в REF 80 и обрезался выше края (жалоба владельца 13.12).
+function refTop(){ return sa.unit===0 ? 140 : 10; }
 function specOf(chIdx){                          // спектр канала в дБ, с усреднением
   if(sa.lastFs!==frame.fs){                      // смена развёртки → новая частотная сетка
     sa.lastFs=frame.fs; sa.init=[false,false]; sa.cacheSeq=[-1,-1];
@@ -713,7 +750,7 @@ function specOf(chIdx){                          // спектр канала в
   const counts = chIdx===0 ? fbuf.ch1 : fbuf.ch2;
   const {w,cg} = windowCoef(sa.winIdx);
   let mean=0; for(let i=0;i<NPTS;i++) mean+=counts[i]; mean/=NPTS;   // убрать DC
-  const kUv = frame.fsmv/256/1000*1e6;           // counts → микровольты
+  const kUv = fsmvOf(chIdx)/256/1000*1e6;         // counts → микровольты по шкале канала
   for(let i=0;i<NPTS;i++){ reA[i]=(counts[i]-mean)*w[i]*kUv; imA[i]=0; }
   fftPlan(reA,imA);
   const out=sa.avg[chIdx], a=Math.min(.95, sa.avgPct/100), half=NPTS/2;
@@ -754,8 +791,8 @@ function specYToF(y){
   return Math.pow(10, a+(b-a)*(1-y/H));
 }
 function dbDiv(){ return SA_DIVS[sa.divIdx]; }
-function dbToY(d){ return (sa.ref-d)/dbDiv()*ppdY; }
-function yToDb(y){ return sa.ref - y/ppdY*dbDiv(); }
+function dbToY(d){ return (effRef()-d)/dbDiv()*ppdY; }
+function yToDb(y){ return effRef() - y/ppdY*dbDiv(); }
 function specColMax(sp,px){                      // максимум дБ в столбце пикселей
   const f0=xToF(px-0.5), f1=xToF(px+0.5);
   let k0=Math.max(1,Math.floor(f0*NPTS/fsTrue()));
@@ -787,13 +824,13 @@ function drawSA(){
   }
   // оси: дБ справа, частота снизу
   ctx.font="10px monospace"; ctx.fillStyle="#8b949e";
-  for(let j=0;j<=DIVY;j++) ctx.fillText((sa.ref-j*dbDiv()).toFixed(0), W-42, Math.min(H-2,j*ppdY+11));
+  for(let j=0;j<=DIVY;j++) ctx.fillText((effRef()-j*dbDiv()).toFixed(0), W-42, Math.min(H-2,j*ppdY+11));
   ctx.textAlign="center";
   if(!sa.logX){ for(let i=1;i<=DIVX;i++) ctx.fillText(fmtHz(fMax()*i/DIVX), i*ppdX, H-20); }
   else { const a=Math.ceil(Math.log10(fMinLog())), b=Math.floor(Math.log10(fMax()));
     for(let p=a;p<=b;p++){ const x=fToX(Math.pow(10,p)); if(x>16&&x<W-16) ctx.fillText(fmtHz(Math.pow(10,p)), x, H-20); } }
   ctx.textAlign="left";
-  if(sa.peak && peak.db > sa.ref-DIVY*dbDiv()+2){
+  if(sa.peak && peak.db > effRef()-DIVY*dbDiv()+2){
     const f=peak.k*fsTrue()/NPTS, x=fToX(f);
     ctx.save(); ctx.setLineDash([5,4]); ctx.strokeStyle=COL.trig; ctx.lineWidth=1;
     ctx.beginPath(); ctx.moveTo(x+.5,0); ctx.lineTo(x+.5,H); ctx.stroke(); ctx.restore();
@@ -825,7 +862,7 @@ function ensureSpecBuf(){
 function pushSpecColumn(){
   ensureSpecBuf();
   const sp=specOf(ui.activeCh);
-  const data=sa.colImg.data, floorDb=sa.ref-DIVY*dbDiv(), spanD=DIVY*dbDiv();
+  const data=sa.colImg.data, floorDb=effRef()-DIVY*dbDiv(), spanD=DIVY*dbDiv();
   for(let py=0;py<H;py++){
     const db=specAtF(sp, specYToF(py));
     let t=(db-floorDb)/spanD; t=t<0?0:t>1?1:t;
@@ -850,7 +887,7 @@ function drawSACorner(mode){
     ctx.fillText("SA  RES "+fmtHz(fsTrue()/NPTS)+"  SPAN "+fmtHz(fMax())+"  win "+SA_WINS[sa.winIdx]+(sa.logX?"  LOG":"  LIN"), 8, 14);
   else
     ctx.fillText("SPECTRO  Δf "+fmtHz(fsTrue()/NPTS)+"  t/div ≈ "+fmtS((W/DIVX)/(streamFps||14))+(sa.logX?"  LOG":"  LIN"), 8, 14);
-  ctx.textAlign="right"; ctx.fillText("REF "+fmtDb(sa.ref)+"  "+dbDiv()+" dB/div", W-8, 14); ctx.textAlign="left";
+  ctx.textAlign="right"; ctx.fillText("REF "+fmtDb(effRef())+"  "+dbDiv()+" dB/div", W-8, 14); ctx.textAlign="left";
   ctx.fillStyle=COL.ch1; ctx.fillText("CH1 "+VDIV_LABELS[cfg.vdiv1], 8, H-6);
   ctx.fillStyle=COL.ch2; ctx.textAlign="right"; ctx.fillText("CH2 "+VDIV_LABELS[cfg.vdiv2], W-8, H-6); ctx.textAlign="left";
 }
@@ -858,7 +895,7 @@ function autoRef(){                              // Ref auto: подстроит
   if(!frame) return;
   const sp=specOf(ui.activeCh);
   let pk=-160; for(let k=2;k<NPTS/2;k++) if(sp[k]>pk) pk=sp[k];
-  sa.ref=Math.max(-155,Math.min(80, Math.ceil((pk+6)/dbDiv())*dbDiv()));
+  sa.ref=Math.max(-155,Math.min(refTop(), Math.ceil((pk+6)/dbDiv())*dbDiv()));
   $("rng-ref").value=sa.ref; updateRefLabel();
 }
 function saPeakDb(){
@@ -867,7 +904,7 @@ function saPeakDb(){
   return pk;
 }
 function refTick(){                          // плавная автоподстройка REF по пику
-  const target=Math.max(-155,Math.min(80, Math.ceil((saPeakDb()+6)/dbDiv())*dbDiv()));
+  const target=Math.max(-155,Math.min(refTop(), Math.ceil((saPeakDb()+6)/dbDiv())*dbDiv()));
   if(Math.abs(target-sa.ref)>=dbDiv()){ sa.ref=target; $("rng-ref").value=sa.ref; updateRefLabel(); }
 }
 function updateRefLabel(){ $("ro-ref").textContent=fmtDb(sa.ref); }
@@ -905,6 +942,7 @@ function setMode(m){
   Object.assign(ui.cur, cursorDefaults());
   sa.init=[false,false]; sa.cacheSeq=[-1,-1];
   $("chk-phosphor").disabled = (m!=="scope");
+  ui.vShiftPx=0; refreshVshiftUI();   // единицы сдвига меняются с режимом — обнуляем
 }
 
 function render(){
@@ -913,7 +951,7 @@ function render(){
   if(frame){
     const age = performance.now() - frameAt;
     $("st-fs").textContent = fmtHz(fsTrue());
-    $("st-fs-mv").textContent = (frame.fsmv/1000).toFixed(3)+" V";
+    $("st-fs-mv").textContent = (frame.fsmv/1000).toFixed(3)+" / "+((frame.fsmv2??frame.fsmv)/1000).toFixed(3)+" V";
     $("st-gnd").textContent = String(frame.gnd);
     if(!$("st-age") || document.activeElement!==$("st-age")) {} // (возраст из статуса сервера)
     void age;
@@ -972,7 +1010,7 @@ function syncPanel(){
   $("trglevel").value=cfg.trglevel; $("trgon").checked=cfg.trgon;
   $("ro-vdiv0").textContent=VDIV_LABELS[cfg.vdiv1]; $("ro-vdiv1").textContent=VDIV_LABELS[cfg.vdiv2];
   posField(0); posField(1);
-  $("ro-time").textContent=TIME_LABELS[cfg.time]+(ui.hz>1? " (÷"+ui.hz+")":"");
+  $("ro-time").textContent=TIME_LABELS[cfg.time]+(ui.hz>1? " (÷"+ui.hz+")": ui.hz<1? " (×"+invZoom(ui.hz)+")":"");
   trigLevelLabel();
   // зум-индикаторы и расширение диапазона сдвига при горизонтальном зуме
   setZin("ro-z0",ui.vz[0]); setZin("ro-z1",ui.vz[1]); setZin("ro-zh",ui.hz);
@@ -1031,11 +1069,11 @@ function wirePanel(){
     const t=parseTime(e.target.value), fs=shiftFs(), lim=Math.max(3072, Math.round(NPTS*(1-1/ui.hz)));
     if(!isFinite(t)){ e.target.classList.add("bad"); setTimeout(()=>e.target.classList.remove("bad"),900); refreshShiftUI(); return; }
     const maxT=lim/fs; ui.shiftN=Math.round(Math.max(-maxT,Math.min(maxT,t))*fs); refreshShiftUI(); };
-  $("rng-vshift").oninput=e=>{setVShiftVolts(+e.target.value/1000);refreshVshiftUI();};
+  $("rng-vshift").oninput=e=>{setVShiftVal(+e.target.value/1000);refreshVshiftUI();};
   $("in-vshift").onchange=e=>{                       // ручной ввод: 120mV / 0.5V / 3div
-    const v=parseVoltsDiv(e.target.value);
+    const v = ui.mode==="scope" ? parseVoltsDiv(e.target.value) : parseDbDiv(e.target.value);
     if(!isFinite(v)){ e.target.classList.add("bad"); setTimeout(()=>e.target.classList.remove("bad"),900); refreshVshiftUI(); return; }
-    setVShiftVolts(v); refreshVshiftUI(); };
+    setVShiftVal(v); refreshVshiftUI(); };
   $("chk-phosphor").onchange=e=>{ui.phosphor=e.target.checked;};
   $("chk-cursors").onchange=e=>{ui.cursorsOn=e.target.checked;$("cursor-readout").textContent="";
     if(e.target.checked) ensureCursorsVisible();};   // включили — курсоры в кадре
@@ -1070,7 +1108,10 @@ function wirePanel(){
   segLocal("sawin", SA_WINS, i=>{ sa.winIdx=i; sa.init=[false,false]; sa.cacheSeq=[-1,-1]; });
   segLocal("sadiv", ["5 dB","10 dB","20 dB"], i=>sa.divIdx=i);
   segLocal("sax", ["LIN f","LOG f"], i=>sa.logX=(i===1));
-  segLocal("saunit", SA_UNITS, i=>{ sa.unit=i; sa.init=[false,false]; sa.cacheSeq=[-1,-1]; updateRefLabel(); });
+  segLocal("saunit", SA_UNITS, i=>{ sa.unit=i; sa.init=[false,false]; sa.cacheSeq=[-1,-1];
+    if(sa.ref>refTop()){ sa.ref=refTop(); $("rng-ref").value=String(sa.ref); }
+    else if(sa.autoRef) refTick();   // смена шкалы — перестроить REF под новые значения
+    updateRefLabel(); });
   $("rng-ref").oninput=e=>{ sa.ref=+e.target.value; updateRefLabel();
     if(sa.autoRef){ sa.autoRef=false; $("chk-refauto").checked=false; } };
   $("btn-ref-auto").onclick=()=>{ autoRef(); };
@@ -1078,7 +1119,7 @@ function wirePanel(){
   $("rng-avg").oninput=e=>{ sa.avgPct=+e.target.value; $("ro-avg").textContent=e.target.value+"%"; };
   $("in-ref").onchange=e=>{ const v=parseFloat(String(e.target.value).replace(/[^\d.+-]/g,""));
     if(!Number.isFinite(v)){ e.target.classList.add("bad"); setTimeout(()=>e.target.classList.remove("bad"),900); return; }
-    sa.ref=Math.max(-160,Math.min(80,v)); $("rng-ref").value=String(sa.ref);
+    sa.ref=Math.max(-160,Math.min(refTop(),v)); $("rng-ref").value=String(sa.ref);
     sa.autoRef=false; $("chk-refauto").checked=false;   // ручная установка отключает авторежим
     updateRefLabel(); e.target.value=""; };
   $("in-avg").onchange=e=>{ const v=parseFloat(String(e.target.value));
@@ -1105,7 +1146,7 @@ function markOn(elId, i){
 
 // ---------- Auto / Fit ----------
 function fitVdivIdx(ppCounts){ // минимально подходящий V/div (размах ~6 делений)
-  const needMv = ppCounts * frame.fsmv / 256 / 6; // мВ на деление
+  const needMv = ppCounts * fsmvOf(ui.activeCh) / 256 / 6; // мВ на деление
   let best = 0;
   for(let i=8;i>=0;i--) if(VDIV_MV[i] >= needMv){ best=i; break; }
   return best;
@@ -1351,9 +1392,9 @@ function shotMeta(){
     trig:{on:cfg.trgon, src:["Ch1","Ch2","Ext"][cfg.trgsrc]||String(cfg.trgsrc), edge:cfg.trgedge?"rising":"falling", level_counts:cfg.trglevel},
     sa:{ref_dbuV:sa.ref, db_per_div:dbDiv(), window:SA_WINS[sa.winIdx], logx:sa.logX, unit:sa.unit?"dBFS":"dBuV", avg_pct:sa.avgPct},
     cursors:ui.cursorsOn?{dt_s:Math.abs(xToN(ui.cur.x2)-xToN(ui.cur.x1))/ fsTrue(),
-      dv_v:Math.abs(yToCounts(ui.cur.y1,ui.activeCh)-yToCounts(ui.cur.y2,ui.activeCh))*voltsPerCount()}:null,
+      dv_v:Math.abs(yToCounts(ui.cur.y1,ui.activeCh)-yToCounts(ui.cur.y2,ui.activeCh))*voltsPerCount(ui.activeCh)}:null,
     measures:ui.mvals||null };
-  if(frame) m.frame={fs_hz:frame.fs, full_scale_mv:frame.fsmv, gnd_counts:frame.gnd, seq:frame.seq};
+  if(frame) m.frame={fs_hz:frame.fs, full_scale_mv:frame.fsmv, full_scale_ch2_mv:frame.fsmv2 ?? frame.fsmv, gnd_counts:frame.gnd, seq:frame.seq};
   return m;
 }
 function shotLines(){
@@ -1362,7 +1403,7 @@ function shotLines(){
   return [
     M.ts+"   режим "+M.mode.toUpperCase()+"   сетка "+DIVX+"\u00d7"+DIVY,
     "TIME/DIV "+fmtS(M.eff_time_div_s)+(M.hzoom>1?"  (\u00f7"+M.hzoom+")":"")+"   shift "+fmtS(M.shift_s)+"   fs "+(f.fs_hz?(f.fs_hz/1000).toFixed(1)+" kHz":"—"),
-    ch(0)+"        "+ch(1)+"   GND "+(f.gnd_counts??"—")+" counts = "+fmtV((f.gnd_counts??0)*voltsPerCount()),
+    ch(0)+"        "+ch(1)+"   GND "+(f.gnd_counts??"—")+" counts = "+fmtV((f.gnd_counts??0)*voltsPerCount(0)),
     "TRG "+M.trig.src+" "+M.trig.edge+"  level "+M.trig.level_counts+" counts"+(M.trig.on?"  TrgOn":"")+
       (M.mode!=="scope"?("   REF "+fmtDb(sa.ref)+"  "+dbDiv()+" dB/div  win "+M.sa.window):""),
     M.cursors?("CURS \u0394t "+fmtS(M.cursors.dt_s)+"   \u0394V "+fmtV(M.cursors.dv_v)):"",
@@ -1457,10 +1498,13 @@ function applyUi(d){
       if(typeof q.win_idx==="number" && q.win_idx!==sa.winIdx){ sa.winIdx=q.win_idx&3; dirtyWin=true; setSeg("sawin",sa.winIdx); }
       if(typeof q.div_idx==="number"){ sa.divIdx=Math.min(2,q.div_idx|0); setSeg("sadiv",sa.divIdx); }
       if(typeof q.log_x==="boolean"){ sa.logX=q.log_x; setSeg("sax", q.log_x?1:0); }
-      if(typeof q.unit==="number" && q.unit!==sa.unit){ sa.unit=q.unit&1; setSeg("saunit",sa.unit); updateRefLabel(); }
+      if(typeof q.unit==="number" && q.unit!==sa.unit){ sa.unit=q.unit&1; setSeg("saunit",sa.unit);
+        if(sa.ref>refTop()){ sa.ref=refTop(); $("rng-ref").value=String(sa.ref); }
+        else if(sa.autoRef) refTick();
+        updateRefLabel(); }
       if(typeof q.peak==="boolean"){ sa.peak=q.peak; $("sa-peak").checked=q.peak; }
       if(Number.isFinite(q.avg_pct)){ sa.avgPct=Math.max(0,Math.min(95,q.avg_pct|0)); $("rng-avg").value=String(sa.avgPct); $("ro-avg").textContent=sa.avgPct+"%"; }
-      if(Number.isFinite(q.ref)){ sa.ref=Math.max(-160,Math.min(80,+q.ref)); $("rng-ref").value=String(sa.ref); updateRefLabel(); }
+      if(Number.isFinite(q.ref)){ sa.ref=Math.max(-160,Math.min(refTop(),+q.ref)); $("rng-ref").value=String(sa.ref); updateRefLabel(); }
       if(typeof q.auto_ref==="boolean"){ sa.autoRef=q.auto_ref; $("chk-refauto").checked=q.auto_ref; }
       if(dirtyWin){ sa.init=[false,false]; sa.cacheSeq=[-1,-1]; }
     }

@@ -15,6 +15,12 @@ pub struct AsyncDevice {
     /// захват внутри замка мог сдаться и отпустить замок. Владелец 13.12:
     /// «родная программа не виснет никогда, кнопки можно давить без ограничений».
     cmd: Arc<std::sync::atomic::AtomicBool>,
+    /// Очередь команд в стиле рабочего EXE вендора: пока читатель гоняет волны,
+    /// команды не борются с ним за замок — становятся в очередь и применяются
+    /// читателем на границе кадра (как вендорный worker между кадрами).
+    queue: Arc<Mutex<std::collections::VecDeque<Settings>>>,
+    /// читатель активен (acquisition-цикл запущен) — команды идут в очередь
+    streaming: std::sync::atomic::AtomicBool,
 }
 
 impl AsyncDevice {
@@ -32,7 +38,44 @@ impl AsyncDevice {
                 }
             });
         }
-        Self { inner, cmd: flag }
+        Self {
+            inner,
+            cmd: flag,
+            queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            streaming: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// включить/выключить режим «читатель крутит волны» (делает acquisition_loop)
+    pub fn set_streaming(&self, on: bool) {
+        self.streaming.store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn is_streaming(&self) -> bool {
+        self.streaming.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// поставить настройку в очередь читателя; вернётся мгновенно, как
+    /// вендорная DLL пишет слот SharePCSUData за 0,1 мкс
+    pub fn enqueue_settings(&self, s: Settings) {
+        let mut q = self.queue.lock().unwrap();
+        // last-write-wins по дубликатам подряд — как один слот вендора:
+        // одинаковые соседние значения не копят очередь
+        if q.back().map(|last| last == &s).unwrap_or(false) {
+            return;
+        }
+        q.push_back(s);
+    }
+
+    /// применить всё, что накопилось в очереди (вызывает читатель на границе
+    /// кадра; команды идут строго по одной, как клик-пакеты между волнами)
+    pub async fn drain_cmds(&self) -> Result<()> {
+        loop {
+            let Some(s) = self.queue.lock().unwrap().pop_front() else {
+                return Ok(());
+            };
+            self.block(move |d| d.apply_settings(&s)).await?;
+        }
     }
 
     /// пометить, что панель чего-то ждёт — долгий захват прервётся сам
@@ -102,6 +145,16 @@ impl AsyncDevice {
         self.block(move |d| d.apply_settings(&s).map(|_| d.settings())).await
     }
 
+    /// путь панели/моста: пока читатель крутит волны — в очередь (мгновенный
+    /// ответ, применение на границе кадра); на останове — сразу на шину
+    pub async fn apply_worker_style(&self, s: Settings) -> Result<Settings> {
+        if self.is_streaming() {
+            self.enqueue_settings(s.clone());
+            return Ok(s);
+        }
+        self.apply_settings(s).await
+    }
+
     /// Настройки в межкадровое окно (без OFF/ON-строба посреди потока).
     pub async fn set_pending(&self, s: Settings) -> Result<Settings> {
         self.block(move |d| d.set_pending_settings(&s)).await
@@ -119,11 +172,13 @@ impl AsyncDevice {
     }
 
     pub async fn run(&self) -> Result<()> {
+        self.drain_cmds().await.ok();
         self.ping();
         self.block(|d| d.run()).await
     }
 
     pub async fn stop(&self) -> Result<()> {
+        self.drain_cmds().await.ok();
         self.ping();
         self.block(|d| d.stop()).await
     }
@@ -145,6 +200,39 @@ impl AsyncDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn worker_queue_applies_in_order_between_frames() {
+        let dev = AsyncDevice::new(Box::new(crate::sim::SimDevice::default()));
+        // читатель активен — команды становятся в очередь и не трогают шину
+        dev.set_streaming(true);
+        let mut s1 = Settings::default();
+        s1.vdiv1 = 3;
+        let mut s2 = Settings::default();
+        s2.vdiv1 = 5;
+        s2.time = 9;
+        dev.apply_worker_style(s1.clone()).await.unwrap();
+        dev.apply_worker_style(s2.clone()).await.unwrap();
+        // на приборе ещё ничего не применилось — только очередь
+        assert_eq!(dev.settings().await.vdiv1, Settings::default().vdiv1);
+        // граница кадра: читатель применяет всё по порядку, последнее — второе
+        dev.drain_cmds().await.unwrap();
+        let eff = dev.settings().await;
+        assert_eq!(eff.vdiv1, 5);
+        assert_eq!(eff.time, 9);
+        // очередь пуста
+        dev.drain_cmds().await.unwrap();
+        // дубликат подряд не копится (last-write-wins как один слот вендора)
+        dev.enqueue_settings(s2.clone());
+        dev.enqueue_settings(s2.clone());
+        assert_eq!(dev.queue.lock().unwrap().len(), 1);
+        // на останове (читателя нет) — применение сразу, без очереди
+        dev.set_streaming(false);
+        let mut s3 = Settings::default();
+        s3.vdiv1 = 7;
+        dev.apply_worker_style(s3).await.unwrap();
+        assert_eq!(dev.settings().await.vdiv1, 7);
+    }
 
     #[tokio::test]
     async fn async_wrapper_drives_sim() {

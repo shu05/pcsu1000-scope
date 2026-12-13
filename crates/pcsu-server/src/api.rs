@@ -131,9 +131,10 @@ pub async fn config(
             );
         }
     }
-    // identical-патч: на ph каждое реальное apply — лотерея «залипнет/нет»
-    // (~1 из 4), а клики без изменения (тот же V/div, возврат ползунка)
-    // приходят пачками. Такого в прибор не отправляем вообще.
+    // identical-патч (тот же V/div, возврат ползунка) в прибор не уходит:
+    // вендор пишет пачку только на реальное изменение, а драйвер сверх того
+    // схлопывает одинаковые apply <150 мс. (Прежняя вера в «лотерею отводов»
+    // оказалась багом wire-таблицы cold_start — исправлен в core 13.12.)
     if next == cur {
         return (
             StatusCode::OK,
@@ -244,10 +245,11 @@ where
     }
     let dev = app.dev.clone().unwrap();
     // если на кнопочной паузе остались неприменённые настройки — догоняем
-    // СЕЙЧАС, чтобы run/single стартовали с актуальной развёрткой
+    // СЕЙЧАС (в очередь или прямо, по состоянию потока), чтобы run/single
+    // стартовали с актуальной развёрткой: run() сам drenит очередь до старта
     if app.cfg_pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
         let want = app.settings_now();
-        if let Ok(a) = dev.apply_settings(want).await {
+        if let Ok(a) = dev.apply_worker_style(want).await {
             *app.cfg_applied.lock().unwrap() = Some(a);
         }
         *app.cfg_last_apply.lock().unwrap() = std::time::Instant::now();
@@ -303,6 +305,7 @@ pub async fn frame(
                     seq: u64::MAX,
                     sample_rate_hz: 0.0,
                     full_scale_mv: 0.0,
+                    full_scale_ch2_mv: 0.0,
                     ground_level: 0.0,
                     trigger_index: pcsu_core::TRIGGER_SAMPLE_INDEX,
                     ch1: vec![],

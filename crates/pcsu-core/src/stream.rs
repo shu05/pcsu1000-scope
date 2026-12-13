@@ -165,6 +165,7 @@ mod tests {
         FrameMeta {
             sample_rate_hz: 1e6,
             full_scale_mv: 2000.0,
+            full_scale_ch2_mv: 2000.0,
             ground_level: 128.0,
         }
     }

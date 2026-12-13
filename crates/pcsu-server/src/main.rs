@@ -177,10 +177,13 @@ async fn serve(
     shared.host = plan.host.clone();
 
     let app = Arc::new(shared);
-    // Единственный в мире применитель настроек: ждёт, пока поток событий от
-    // ползунков/кнопок утихнет (или пройдёт 600 мс), и пишет в прибор ОДНУ
-    // финальную конфигурацию. Иначе drag за 1 секунду = 30 циклов OFF→ON,
-    // очередь на device-локе и «зависание» с петлёй реабилитации.
+    // Очередь команд в стиле вендора (уроки 13.12, панель 8095 + живые трассы
+    // Pc_Lab2000se): применитель НЕ ждёт «тишины» ползунков и не держит GAP —
+    // каждое желаемое состояние сразу уходит в очередь драйвера, а читатель
+    // применяет её на границе кадра, по одной пачке, как клик-пакеты вендора
+    // между волн непрерывного RUN. Прежние окна склейки 2.5 с, выдержка 700 мс
+    // и «перелатч В/дел ×5» лечили несуществующую болячку: случайные отводы
+    // шкалы оказались нашим багом wire-таблицы (cold_start), починенным в core.
     {
         let applier = Arc::clone(&app);
         tokio::spawn(async move {
@@ -190,52 +193,15 @@ async fn serve(
                 if !applier.cfg_pending.swap(false, Ordering::AcqRel) {
                     continue;
                 }
-                // Окно склейки: пока события идут, копим их; принудительная
-                // запись — не раньше чем через 2.5 с непрерывного потока
-                // (вендорский аналог — применение по отпусканию ручки).
-                let t0 = std::time::Instant::now();
-                while applier.cfg_pending.swap(false, Ordering::AcqRel)
-                    && t0.elapsed() < std::time::Duration::from_millis(2500)
-                {
-                    tokio::time::sleep(std::time::Duration::from_millis(90)).await;
-                }
-                // Глобальная выдержка между записями в прибор: непрерывный
-                // поток изменений (drag, sweep агента) не должен превращаться
-                // в конвейер OFF→ON — каждый цикл обрывает текущий захват, и
-                // записи начинают пожирать кадры (наблюдено 11.12: редкие
-                // кадры и «лестница» из обрывков вместо сигнала).
                 let Some(dev) = applier.dev.clone() else { continue };
                 let want = applier.settings_now();
                 if *applier.cfg_applied.lock().unwrap() == Some(want.clone()) {
-                    continue; // прибор уже в этом состоянии
+                    continue; // прибор уже в этом состоянии (или уже в очереди)
                 }
-                // Оцифровка идёт: OFF/ON-стробов вообще нет — настройки уходят
-                // в межкадровое окно читателя (OFF посреди записи вешает FPGA,
-                // замер полётным самописцем 11.12). На останове — полный цикл.
-                const GAP: std::time::Duration = std::time::Duration::from_millis(700);
-                while applier.cfg_last_apply.lock().unwrap().elapsed() < GAP {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    applier.cfg_pending.swap(false, Ordering::AcqRel);
-                }
-                let st = dev.state().await;
-                if matches!(st, pcsu_core::device::RunState::Running | pcsu_core::device::RunState::Single) {
-                    // Смена панели на идущей оцифровке — только как клик RUN
-                    // у вендора: «стоп → применить → старт». Любые слова
-                    // панели посреди захвата глушат ПЛИС (ночные замеры
-                    // 11.12: живая пачка валит поток через клик на обеих
-                    // транспортных дорожках; остановочный путь — ноль из 60).
-                    let _ = dev.stop().await;
-                    match dev.apply_settings(want.clone()).await {
-                        Ok(applied) => { *applier.cfg_applied.lock().unwrap() = Some(applied); }
-                        Err(e) => pcsu_core::ftdi::note(format_args!("pcsu: применение настроек не прошло: {}", e.reason())),
-                    }
-                    if let Err(e) = dev.run().await {
-                        pcsu_core::ftdi::note(format_args!("pcsu: автозапуск после применения не прошёл: {}", e.reason()));
-                    }
-                    *applier.cfg_last_apply.lock().unwrap() = std::time::Instant::now();
-                    continue;
-                }
-                match dev.apply_settings(want).await {
+                // На бегущей оцифровке — в очередь (мгновенный ответ, применение
+                // между волн), на останове — сразу на шину. OFF/ON-стробов нет
+                // никогда: OFF посреди захвата вешает ПЛИС (замер 11.12).
+                match dev.apply_worker_style(want.clone()).await {
                     Ok(applied) => { *applier.cfg_applied.lock().unwrap() = Some(applied); }
                     Err(e) => pcsu_core::ftdi::note(format_args!("pcsu: применение настроек не прошло: {}", e.reason())),
                 }

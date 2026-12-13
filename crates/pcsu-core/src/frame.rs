@@ -1,7 +1,7 @@
 //! Кадр прибора и его парсер.
 //!
 //! Контракт кадра взят из буфера `ReadCh1/ReadCh2` DLL DSOLink
-//! (`/home/dsh/scope/velleman/PCSU1000_DLL_SPEC.md` §4):
+//! (`спецификация DLL вендора` §4):
 //! - `[0]` sample rate в Гц, `[1]` full scale в мВ, `[2]` GND level в отсчётах
 //!   АЦП (может выходить за 0..255 при смещении Y-position),
 //!   `[3..4098]` 4096 отсчётов АЦП 0..255; точка триггера PCSU1000 — `[1027]`,
@@ -25,8 +25,13 @@ pub struct FrameMeta {
     /// Фактическая частота дискретизации кадра, Гц (buffer[0]). Она НЕ
     /// выводится из индекса time/div — единственный авторитетный источник.
     pub sample_rate_hz: f64,
-    /// Полный размах АЦП в мВ на текущих настройках канала (buffer[1]).
+    /// Полный размах АЦП в мВ на текущих настройках CH1 (buffer[1]).
+    /// У каждого канала СВОЯ шкала: 13.12 вечер — владелец выбрал CH1 2 В/дел,
+    /// и трасса CH2 выросла в два раза, потому что оба канала масштабировали
+    /// шкалой CH1. С тех пор CH2 несёт собственное поле.
     pub full_scale_mv: f64,
+    /// Полный размах АЦП в мВ на настройках CH2.
+    pub full_scale_ch2_mv: f64,
     /// Уровень GND в отсчётах АЦП (buffer[2]); может выходить за 0..255 при
     /// сдвинутой Y-position.
     pub ground_level: f64,
@@ -39,6 +44,7 @@ pub struct Frame {
     pub seq: u64,
     pub sample_rate_hz: f64,
     pub full_scale_mv: f64,
+    pub full_scale_ch2_mv: f64,
     pub ground_level: f64,
     /// Индекс точки триггера внутри данных (всегда 1024 для PCSU1000).
     pub trigger_index: usize,
@@ -58,13 +64,21 @@ impl Frame {
         FrameMeta {
             sample_rate_hz: self.sample_rate_hz,
             full_scale_mv: self.full_scale_mv,
+            full_scale_ch2_mv: self.full_scale_ch2_mv,
             ground_level: self.ground_level,
         }
     }
 
-    /// Пересчёт отсчётов в вольты относительно GND-метки текущего кадра.
+    /// Шкала канала в В/отсчёт: 0 → CH1, 1 → CH2.
+    pub fn volts_per_count(&self, ch: usize) -> f64 {
+        let fs = if ch == 1 { self.full_scale_ch2_mv } else { self.full_scale_mv };
+        fs / 256.0 / 1000.0
+    }
+
+    /// Пересчёт отсчётов в вольты относительно GND-метки текущего кадра
+    /// (шкала CH1 — исторический вызов; для CH2 нужен [`Self::volts_ch`]).
     pub fn volts(&self, counts: &[u8]) -> Vec<f64> {
-        let k = self.full_scale_mv / 256.0 / 1000.0;
+        let k = self.volts_per_count(0);
         counts
             .iter()
             .map(|&c| (f64::from(c) - self.ground_level) * k)
@@ -74,8 +88,17 @@ impl Frame {
     pub fn ch1_volts(&self) -> Vec<f64> {
         self.volts(&self.ch1)
     }
+    /// Пересчёт отсчётов произвольного канала в вольты по ЕГО шкале.
+    pub fn volts_ch(&self, ch: usize, counts: &[u8]) -> Vec<f64> {
+        let k = self.volts_per_count(ch);
+        counts
+            .iter()
+            .map(|&c| (f64::from(c) - self.ground_level) * k)
+            .collect()
+    }
+
     pub fn ch2_volts(&self) -> Vec<f64> {
-        self.volts(&self.ch2)
+        self.volts_ch(1, &self.ch2)
     }
 
     /// Секунды до/после точки триггера для n-го отсчёта.
@@ -135,6 +158,7 @@ impl FrameParser {
                 seq,
                 sample_rate_hz: self.meta.sample_rate_hz,
                 full_scale_mv: self.meta.full_scale_mv,
+                full_scale_ch2_mv: self.meta.full_scale_ch2_mv,
                 ground_level: self.meta.ground_level,
                 trigger_index: TRIGGER_SAMPLE_INDEX,
                 ch1: std::mem::take(&mut self.ch1),
@@ -147,7 +171,7 @@ impl FrameParser {
     }
 }
 
-// TODO(protocol-re): уточнить по разборам — реальная wire-раскладка канала
+// TODO(protocol-re): уточнить по разбору — реальная wire-раскладка канала
 // (CH1→CH2 блоками или чередование) и где в потоке лежат байты заголовка
 // fs/full-scale/ground. Сейчас блоки CH1-then-CH2, заголовок из контекста.
 
@@ -159,6 +183,7 @@ mod tests {
         FrameMeta {
             sample_rate_hz: 1e6,
             full_scale_mv: 4000.0,
+            full_scale_ch2_mv: 4000.0,
             ground_level: 128.0,
         }
     }
@@ -186,7 +211,8 @@ mod tests {
         let f = Frame {
             seq: 0,
             sample_rate_hz: 1e6,
-            full_scale_mv: 4000.0, // 256 кодов = 4 В
+            full_scale_mv: 4000.0,
+            full_scale_ch2_mv: 4000.0, // 256 кодов = 4 В
             ground_level: 128.0,
             trigger_index: TRIGGER_SAMPLE_INDEX,
             ch1: vec![128, 255, 0],
@@ -205,6 +231,7 @@ mod tests {
             seq: 0,
             sample_rate_hz: 1e6,
             full_scale_mv: 1.0,
+            full_scale_ch2_mv: 1.0,
             ground_level: 0.0,
             trigger_index: TRIGGER_SAMPLE_INDEX,
             ch1: vec![],

@@ -1,7 +1,7 @@
 //! ЕДИНСТВЕННОЕ место кодирования команд прибора в wire-байты.
 //!
-//! Протокол закрыт полностью: разбор поведения PCSU1000.EXE + эталонная
-//! трасса холодного запуска `cold_run_1212_ok_today.log` + живые
+//! Протокол закрыт полностью: разбор PCSU1000.EXE  + эталонная
+//! трасса холодного запуска `golden-trace-1212.log` + живые
 //! pyusb/D2XX-проверки (10–11.12.2026). ФИНАЛЬНАЯ модель: PROM-конфигурация
 //! FPGA — только «загрузчик» (бесконечный поток-заполнитель `31 60`+ff, на
 //! управляющие слова не реагирует); настоящая осциллографная машина = образ
@@ -28,7 +28,15 @@
 //! b30 ETS            — режим ETS (e91a≠0); при ETS код развёртки |= 0x80
 //! b29 строб оцифровки — пульс захвата: 1 → идёт кадр, 0 → пауза (наш strobe)
 //! b28 фронт e72d     — ИНВЕРТИРУЕТСЯ при источнике Ch2; ↑→0, ↓→1 (наблюдение)
-//! b27 разр. уровня e72c — «триггер по уровню включён» (наш trgon)
+//! b27 свободный ход e72c — СТАВИТСЯ ПРИ ВЫКЛЮЧЕННОМ триггере (наш !trgon).
+//!   Живое наблюдение 13.12 вечер (трасса на бегущем вендоре, pid 16196):
+//!   клик Off → RUN-пара B800/9800 (b27=1, волна на каждый строб независимо
+//!   от уровня), клик On → B000/9000 (b27=0, ПЛИС ждёт компаратор и при
+//!   недостижимом уровне молчит: шина пуста, экран «Waiting for trigger»).
+//!   Прежняя трактовка «b27=разрешение уровня» была вывернута наизнанку —
+//!   с ней наш триггер никогда не gating-овал. Старое золотое A27D4902 из
+//!   холодного трейса 12.12 имело b27=0 ⇒ та сессия работала С ВКЛЮЧЁННЫМ
+//!   триггером (метка «Trig Off» в тесте была ошибочной).
 //! b9..8 источник     — 0=Ch1, 1=Ch2, 2=Ext (живой вендор работал с src=2!)
 //! b7..0 код развёртки — лестница подтверждена живьём (7C=100µs, 7D=50µs...)
 //! b15..8 low: байт CH1, b7..0 low: байт CH2 (маскированные, см. ch_byte)
@@ -112,8 +120,8 @@ pub struct ProtocolSpec {
     pub ch_mask_off: [u8; 2],
     pub ch_or_off: [u8; 2],  // (старая модель, больше не применяется на проводе)
     // ---- коды развёртки: поле rate (биты 0..7 старшего слова); лестница
-    // подтверждена живьём (7C=100µs, 7D=50µs, 7E=20µs, 40=10µs, 20=5µs).
-    // ETS (индексы 15..18) первой версией НЕ реализован: код 0x00 и b30/0x80.
+    // подтверждена разбором + трассой целиком (7C=0.1ms, 7D=50µs, 7E=20µs,
+    // 40=10µs, 20=5µs, 00=2µs/50MS/s). ETS (15..18) первой версией НЕ реализован.
     pub rate_codes: [u8; 19],
     // ---- триггер: источник на проводе 0=Ch1, 1=Ch2, 2=Ext (уточнено трассой)
     pub trg_src_ch1: u8,
@@ -127,7 +135,7 @@ pub struct ProtocolSpec {
     // ---- биты старшего слова управляющего слова (нумерация 32-битного CW:
     // b31..b16 здесь; b27=e72c разр. уровня, b28=e72d фронт, b29 строб,
     // b30 ETS, b31 apply — золотое слово 0xA27D4902)
-    pub bit_lvl_en: u8, // 11 (в 16-битном high) = b27 e72c
+    pub bit_lvl_en: u8, // 11 (в 16-битном high) = b27 e72c свободный ход
     pub bit_edge: u8,   // 12 = b28 e72d (инвертируется при источнике Ch2)
     pub bit_strobe: u8, // 13 = b29 строб оцифровки (пульс захвата)
     pub bit_ets: u8,    // 14 = b30 режим ETS
@@ -141,7 +149,7 @@ impl Default for ProtocolSpec {
         // Wire-форма байтов канала (включён) — прогон панелей вендора 12.12.2026,
         // fp_9256.log: CH1 нажатия 2V…5mV дали ровно эти 9 слов в CW:
         // 24 2c 6c 21 29 69 22 2a 6a (совпали с switch(e720/e721) из кода).
-        let vdiv_raw_ch1: [Option<u8>; 9] = [
+        let mut vdiv_raw_ch1: [Option<u8>; 9] = [
             Some(0x24), Some(0x2C), Some(0x6C), Some(0x21), Some(0x29),
             Some(0x69), Some(0x22), Some(0x2A), Some(0x6A),
         ];
@@ -149,12 +157,18 @@ impl Default for ProtocolSpec {
             Some(0x48), Some(0x58), Some(0x59), Some(0x44), Some(0x54),
             Some(0x55), Some(0x42), Some(0x52), Some(0x53),
         ];
-        // ВРЕМЕННЫЙ ЛАЗЕЙКА ДЛЯ ЗАМЕРОВ (12.12 ночь, разбор «2V/div saturates»):
-        // PCSU_RAW_CH2_0=xx переопределяет код шага 2V на канале 2.
-        if let Some(v) = std::env::var("PCSU_RAW_CH2_0").ok()
-            .and_then(|s| u8::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
-        {
-            vdiv_raw_ch2[0] = Some(v);
+        // ВРЕМЕННЫЙ ЛАЗЕЙКА ДЛЯ ЗАМЕРОВ (12.12 ночь, разбор «2V/div saturates»;
+        // 13.12 вечер — тот же разбор для CH1): PCSU_RAW_CH1_0 / PCSU_RAW_CH2_0
+        // переопределяют код шага 2V на соответствующем канале.
+        for (var, dst) in [
+            ("PCSU_RAW_CH1_0", &mut vdiv_raw_ch1[0]),
+            ("PCSU_RAW_CH2_0", &mut vdiv_raw_ch2[0]),
+        ] {
+            if let Some(v) = std::env::var(var).ok()
+                .and_then(|t| u8::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok())
+            {
+                *dst = Some(v);
+            }
         }
         Self {
             bitbang_mask: 0x07,
@@ -188,14 +202,15 @@ impl Default for ProtocolSpec {
             ch_mask_off: [0xDF, 0xDF],
             ch_or_off: [0x10, 0x20],
             rate_codes: [
-                0x60, 0x61, 0x62, 0x70, 0x71, 0x72, 0x78, 0x79, 0x7A, 0xFF, 0x7C, 0x7D, 0x7E,
-                0x40, 0x20, 0x00, 0x00, 0x00, 0x00,
-            ], // прогон времени вендором 12.12.2026 (fp_9256.log) + switch(e722→e739):
-               // 100ms=60 50=61 20=62 10=70 5=71 2=72 1m=78 .5=79 .2=7a | 50u=7c 20u=7d 10u=7e
-               // 5u=40 2u=20 (1u=00 — в нашей лесенке шага 1µs нет). Кнопка 0.1ms у вендора
-               // МЁРТВАя: в switch нет ветки, нажатие не меняло CW (проверено живьём);
-               // 0xFF = sentinel, time_rate() отвечает Err. Раньше idx9 притворялся 100µs
-               // и дефолт 0.1ms реально ехал как 50µs. // TODO(protocol-re): ETS-множители idx15..18
+                0x60, 0x61, 0x62, 0x70, 0x71, 0x72, 0x78, 0x79, 0x7A, 0x7C, 0x7D, 0x7E,
+                0x40, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ], // лестница развёртки вендора (разбор switch(e722), метки кнопок mem.bin
+               // и полный раскод 18 807 CW-кадров fp9256b.log, сверка agent-12 13.12):
+               // 100ms=60 50=61 20=62 10=70 5=71 2=72 1m=78 .5=79 .2=7a .1m=7C | 50u=7D
+               // 20u=7E 10u=40 5u=20 2u=00. Прежняя таблица была сдвинута на шаг в хвосте:
+               // 0.1ms считалась мёртвой, а кнопка 2µs реально ездила как 5µs.
+               // idx14=0x00 (50 MS/s) кодом подтверждён, но живьём нами ещё не отправлялся.
+               // TODO(protocol-re): ETS-множители idx15..18
             trg_src_ch1: 0,
             trg_src_ch2: 1, // трасса: 0=Ch1, 1=Ch2, 2=Ext
             trg_src_ext: 2,
@@ -222,14 +237,16 @@ impl ProtocolSpec {
     /// `ch_on=true` дают ровно это; золотое слово A27D:4902 старым путём
     /// `default()` остаётся нетронутым.
     pub fn cold_start() -> Self {
-        let mut raw_ch1 = <[Option<u8>; 9]>::default();
-        raw_ch1[1] = Some(0x2C); // 1V/div: wire-код из трассы 11.12
-        let mut raw_ch2 = <[Option<u8>; 9]>::default();
-        raw_ch2[1] = Some(0x58); // CH2 той же панели
+        // 13.12 вечер, корень «2В квадрат / 2В мёртв»: прежняя версия гасила
+        // vdiv_raw_* в None на всех индексах кромe 1В, и ch_byte проваливался
+        // в ЧИСТУЮ таблицу vdiv_codes (0x01,0x1B…) — а это коды switch() DLL,
+        // не wire-форма. На шину уходил 0x01 вместо вендоровских 0x24/0x48 →
+        // ПЛИС ставила неверный банк: 2В/дел = обрез, CH2 2В = ноль.
+        // Wire-формы всех 9 ступеней обоих каналов наблюдены из fp_9256
+        // (24 2c 6c 21 29 69 22 2a 6a / 48 58 59 44 54 55 42 52 53) — их и
+        // держит default(); здесь только маски в 0xFF (коды без маскирования).
         Self {
             ch_mask_on: [0xFF, 0xFF],
-            vdiv_raw_ch1: raw_ch1,
-            vdiv_raw_ch2: raw_ch2,
             ..Self::default()
         }
     }
@@ -260,7 +277,7 @@ pub struct CwParams {
     pub ch2_byte: u8,   // маскированный байт CH2
     pub rate: u8,       // код развёртки (без b30)
     pub src_bits: u8,   // 0=Ch1, 1=Ch2, 2=Ext
-    pub lvl_en: bool,   // b27 e72c — разрешение уровня (наш trgon)
+    pub free_run: bool, // b27 e72c — свободный ход: ставится при trgon=false (13.12)
     pub edge_bit: bool, // b28 e72d — уже с учётом инверсии при Ch2
     pub ets: bool,      // b30; также rate|=0x80 и ch2|=0x80
     /// Трасса ETS 898–905 с: слова цикла ставят **только** бит 7 байта CH2
@@ -289,7 +306,7 @@ pub fn control_word(spec: &ProtocolSpec, p: &CwParams) -> WireFrame {
     if p.ets_high_only {
         high16 |= 1 << spec.bit_ets; // трасса ETS: 4000/6000 без rate|0x80
     }
-    if p.lvl_en {
+    if p.free_run {
         high16 |= 1 << spec.bit_lvl_en;
     }
     if p.edge_bit {
@@ -382,9 +399,10 @@ pub fn time_rate(spec: &ProtocolSpec, idx: u8) -> Result<u8> {
     }
     let code = spec.rate_codes[idx as usize];
     if code == 0xFF {
+        // sentinel больше не встречается в таблице (0.1ms = 0x7C, агент-12 13.12);
+        // ветка остаётся страховкой для кастомных спецификаций
         return Err(Error::Feature(
-            "0.1 ms/div аппаратно не существует: у вендора кнопка без кода (прогон 12.12)"
-                .to_string(),
+            "нет кода развёртки для этого индекса".to_string(),
         ));
     }
     Ok(code)
@@ -402,7 +420,7 @@ pub fn encode_ets_words(
         ch2_byte: ch_byte(spec, 1, s.vdiv2),
         rate: time_rate(spec, s.time)?,
         src_bits: trg_src_bits(spec, s.trgsrc),
-        lvl_en: s.trgon,
+        free_run: !s.trgon,
         edge_bit: edge_bit(spec, s.trgedge, s.trgsrc),
         ets: false,
         ets_ch2_only: true,
@@ -444,11 +462,21 @@ pub fn ypos_byte(spec: &ProtocolSpec, ypos: i8) -> u8 {
 /// калибровочная сумма банка усилителя. Без неё ПЛИС остаётся в банке
 /// предыдущей ступени: на 2 В/дел усиление не падает вдвое, экран рисует
 /// двойной размах («размах больше и макушки плоские» — разбор 13.12 ночи).
-pub const CAL_BANK_CH1: [i16; 9] = [-9, -11, -8, -9, -11, -8, -9, -11, -8];
-pub const CAL_BANK_CH2: [i16; 9] = [-6, -3, -8, -6, -3, -8, -6, -3, -8];
+pub const CAL_BANK_CH1: [i16; 9] = [-8, -9, -11, -8, -9, -11, -8, -9, -11];
+pub const CAL_BANK_CH2: [i16; 9] = [-8, -6, -3, -8, -6, -3, -8, -6, -3];
 
 /// Байт регистра позиции с банковскалой выбранной ступени V/div.
 pub fn ypos_cal_byte(spec: &ProtocolSpec, ypos: i8, vdiv: u8, ch2: bool) -> u8 {
+    // ВРЕМЕННАЯ ЛАЗЕЙКА (13.12 вечер): абсолютный байт r7/r5 для ступени 2В
+    // (vdiv=0) — поиск истинного банка усилителя, т.к. 2В ведёт себя как 0.5В.
+    if vdiv == 0 {
+        let var = if ch2 { "PCSU_R5_V0" } else { "PCSU_R7_V0" };
+        if let Ok(t) = std::env::var(var) {
+            if let Some(v) = u8::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok() {
+                return v;
+            }
+        }
+    }
     let bank = if ch2 {
         CAL_BANK_CH2[vdiv.min(8) as usize]
     } else {
@@ -476,7 +504,7 @@ fn cw_for(spec: &ProtocolSpec, s: &Settings, apply: bool, strobe: bool) -> WireF
             ch2_byte: ch_byte(spec, 1, s.vdiv2),
             rate: time_rate(spec, s.time).unwrap_or(0), // ETS отсекается выше по стеку
             src_bits: trg_src_bits(spec, s.trgsrc),
-            lvl_en: s.trgon,
+            free_run: !s.trgon,
             edge_bit: edge_bit(spec, s.trgedge, s.trgsrc),
             // ETS по трассе 898–905 с: legacy-комбо (rate|0x80 + старший бит
             // сразу везде) прибор в ETS не вводил — волна оставалась филлером.
@@ -509,7 +537,7 @@ pub fn encode_ets_exit(spec: &ProtocolSpec, s: &Settings) -> Result<[WireFrame; 
                 ch2_byte: ch_byte(spec, 1, s.vdiv2),
                 rate: time_rate(spec, s.time).unwrap_or(0),
                 src_bits: trg_src_bits(spec, s.trgsrc),
-                lvl_en: s.trgon,
+                free_run: !s.trgon,
                 edge_bit: edge_bit(spec, s.trgedge, s.trgsrc),
                 ets: false,
                 ets_ch2_only: false, // трасса: ch2=53 без 0x80 уже здесь
@@ -520,6 +548,36 @@ pub fn encode_ets_exit(spec: &ProtocolSpec, s: &Settings) -> Result<[WireFrame; 
         )
     };
     Ok([mk(false), mk(true)])
+}
+
+/// Пересчёт экранного счётчика уровня в ШКАЛУ КОМПАРТОРА ПЛИС.
+///
+/// Экран и компаратор живут в разных шкалах. Калибровка вендора
+/// (WinDso.ini [Calibration_1000], снята 13.12 с живой панели): 0 В = 90
+/// отсчётов DAC, нижний/верхний упоры ползунка 47/130 — т.е. ≈5 DAC-отсчётов
+/// на вольт и НЕ зависит от В/дел (набор калибровок один). Экранные счётчики:
+/// GND≈119 при 2 В/дел, p99−p1 синуса 66 отсчётов = 4.1 В → 16.1 экранных
+/// отсчёта на вольт при 2 В/дел (измерено 13.12); scaleится обратно
+/// пропорционально В/дел (32.2/В_на_деление).
+///
+/// Было: raw `s.trglevel` прямо в reg0 — компаратор получал случайное
+/// напряжение (127 ≈ +7.4 В на 1 В/дел), а с всегда взведённым b27 это было
+/// не видно. Стало: честный пересчёт по действующему В/дел канала-источника.
+pub fn trig_dac(s: &Settings) -> u8 {
+    // милливольты на деление по лестнице В/дел (индексы vdiv1/vdiv2)
+    const VDIV_MILLI: [i32; 9] = [2000, 1000, 500, 200, 100, 50, 20, 10, 5];
+    let vdiv = VDIV_MILLI[(if matches!(s.trgsrc, TrgSource::Ch2) {
+        s.vdiv2
+    } else {
+        s.vdiv1
+    } % 9) as usize];
+    // экранная середина (0 В) при нулевом смещении = 119 (замер 13.12;
+    // калибровочный offs_1=121 из ini того же порядка — дрейф за годы)
+    let delta_scr = i64::from(s.trglevel) - 119;
+    // вольты = delta_scr * vdiv_mv / 32200 (32.2 отсчёта/В при 1 В/дел);
+    // DAC = 90 + 5*вольты = 90 + delta_scr * vdiv_milli / 6440
+    let dac = 90i64 + (delta_scr * i64::from(vdiv) + 3220).div_euclid(6440);
+    dac.clamp(0, 254) as u8
 }
 
 /// Пульс оцифровки: пара CW со strobe=0 / strobe=1. Между ними драйвер держит
@@ -539,7 +597,7 @@ pub fn encode_apply_settings(spec: &ProtocolSpec, s: &Settings) -> Result<Vec<Wi
         spec.trig_level_reg_ch1
     };
     Ok(vec![
-        write_register(spec, lvl_reg, s.trglevel),
+        write_register(spec, lvl_reg, trig_dac(s)),
         write_register(spec, spec.ypos_reg_ch1, ypos_byte(spec, s.ypos1)),
         write_register(spec, spec.ypos_reg_ch2, ypos_byte(spec, s.ypos2)),
         cw_for(spec, s, false, false), // rate уже провалидирован выше
@@ -563,13 +621,13 @@ pub fn encode_apply_live(spec: &ProtocolSpec, s: &Settings) -> Result<Vec<WireFr
         spec.trig_level_reg_ch1
     };
     Ok(vec![
-        write_register(spec, lvl_reg, s.trglevel),
-        // 13.12: банковскалу по В/дел проверили живьём — усиление от неё НЕ
-        // зависит (размах залип на одном числе при всех ступенях), дрейф
-        // ±3 LSB в трассе = смещение, не банк. Регистры позиции пишем как
-        // раньше; вопрос шага 2В/дел решаем трассой вендора (agent-7).
-        write_register(spec, spec.ypos_reg_ch1, ypos_byte(spec, s.ypos1)),
-        write_register(spec, spec.ypos_reg_ch2, ypos_byte(spec, s.ypos2)),
+        write_register(spec, lvl_reg, trig_dac(s)),
+        // 13.12 вечер (STARTUP.md): вендор пишет r7/r5 С БАНКОСКАЛОЙ декады:
+        // 121 + {CH1: 0,−1,−3 | CH2: 0,+2,+5} + ypos − 1. Прежняя константа
+        // 0x77/0x80 на всех ступенях — расхождение с трассой до 4 LSB и,
+        // возможно, причина чужого банка у аналога. Пишем банковый байт.
+        write_register(spec, spec.ypos_reg_ch1, ypos_cal_byte(spec, s.ypos1, s.vdiv1, false)),
+        write_register(spec, spec.ypos_reg_ch2, ypos_cal_byte(spec, s.ypos2, s.vdiv2, true)),
         // 13.12 вечер: вендор при КАЖДОМ нажатии пишет ДВА слова —
         // сначала CW(ap=0, str=1) («2Rxx»), затем CW(ap=1, str=1) («ARxx»);
         // трасса 78968 мс: REG0/7/5 → 2878 → A878. Одиночное A-слово
@@ -588,7 +646,7 @@ pub fn encode_trig_level_reg(spec: &ProtocolSpec, s: &Settings) -> Result<WireFr
     } else {
         spec.trig_level_reg_ch1
     };
-    Ok(write_register(spec, lvl_reg, s.trglevel))
+    Ok(write_register(spec, lvl_reg, trig_dac(s)))
 }
 
 /// «Run» = вооружить непрерывный цикл: управляющее слово с apply=1.
@@ -609,7 +667,7 @@ pub fn encode_stop(spec: &ProtocolSpec, s: &Settings) -> Result<WireFrame> {
     Ok(cw_for(spec, s, false, false))
 }
 
-/// Инициализационный ритуал — эталонная трасса `cold_run_1212_ok_today`
+/// Инициализационный ритуал — эталонная трасса `golden-trace-1212`
 /// (11.12): `OpenEx(BY_SERIAL "YEL952TL")` → `FT_ResetDevice` →
 /// `SetBitMode(0x07,en=1)` → одиночные записи `FF FF FD F7` с `GetBitMode`
 /// между ними (после `FD` DONE=0, после `F7` DONE=1; на Linux GBM врёт —
@@ -626,7 +684,7 @@ pub fn encode_vendor_init(_spec: &ProtocolSpec) -> Vec<WireFrame> {
 }
 
 // ------------------------------------------------- эталонные слова вендора (12.12 вечер)
-// Дословные байты из золотой трассы холодного запуска (эталонная запись cold_run_1212_ok_today.log):
+// Дословные байты из золотой трассы холодного запуска (golden-trace-1212.log):
 // после загрузки образа ПЛИС поднимает оцифровку ТОЛЬКО полной пачкой
 // {рег уровня, рег7, рег5, строб A, строб B}; одиночные CW-стробы свежая ПЛИС
 // игнорирует. Кадры при этом идут в порядке [8192 отсчёта][ID], чётные байты —
@@ -685,10 +743,13 @@ pub fn build_settings(vdiv: u8, time_idx: u8, trg_src: TrgSource) -> Settings {
         ypos2: -6, // reg5 = 0x7A из трассы
         coup1: Coupling::Dc,
         coup2: Coupling::Dc,
-        trgon: true,
+        // 13.12 вечер: золотое слово запуска A878 имеет b27=1 — панель
+        // стартует с ВЫКЛЮЧЕННЫМ триггером (b27 = свободный ход). Прежний
+        // trgon:true противоречил собственному золотому слову.
+        trgon: false,
         trgsrc: trg_src,
         trgedge: TrgEdge::Positive,
-        trglevel: 0, // reg0 = 0x00 из трассы
+        trglevel: 0, // экранное дно; в DAC пересчитывается trig_dac()
     }
 }
 
@@ -1000,9 +1061,12 @@ mod tests {
         let s = Settings {
             vdiv1: 5, // 50mV → wire 0x69, в выкл. виде 0x49
             vdiv2: 6, // 20mV → wire 0x42, в выкл. виде 0x02
-            time: 11, // rate 0x7D — ровно как в золотом слове
+            time: 10, // 50µs → rate 0x7D (лестница 13.12: 7C это 0.1ms!)
             trgsrc: TrgSource::Ext, // src=2 на проводе
-            trgon: false,           // b27=0
+            trgon: true,            // b27=0: та сессия была С ВКЛЮЧЁННЫМ
+                                    // триггером — сегодня (13.12 вечер) живьём
+                                    // видно, что b27=1 ставится только при Off;
+                                    // старая метка «Trig Off» была ошибочной
             trgedge: TrgEdge::Positive,
             ..Default::default()
         };
@@ -1011,13 +1075,61 @@ mod tests {
         assert_eq!(f1.len(), 66);
         let (low0, high0) = decode_control_word(&sp, &f0).unwrap();
         let (low1, high1) = decode_control_word(&sp, &f1).unwrap();
-        // включённые каналы: CH1 0x69, CH2 0x42 целиком; rate 50µs=0x7C
-        assert_eq!((high1, low1), (0xA27C, 0x6942), "CW со strobe=1");
-        assert_eq!((high0, low0), (0x827C, 0x6942), "CW со strobe=0");
+        // включённые каналы: CH1 0x69, CH2 0x42 целиком; rate 50µs=0x7D
+        assert_eq!((high1, low1), (0xA27D, 0x6942), "CW со strobe=1");
+        assert_eq!((high0, low0), (0x827D, 0x6942), "CW со strobe=0");
         // пары байтов старшего слова — буквально из трассы: d=1 → FF/FD,
         // d=0 → FE/FC; бит15 (apply)=1 в обоих словах, бит14 (ETS)=0
         assert_eq!(&f1[0..2], &[0xFF, 0xFD]); // b31 apply=1
         assert_eq!(&f1[2..4], &[0xFE, 0xFC]); // b30 ETS=0
+    }
+
+    /// ЖИВОЕ золото 13.12 вечер (трасса на бегущем вендоре pid 16196, панель
+    /// 2µs/div, CH1 2V, CH2 1V, Src=Ch1, фронт ▼): клик Off → RUN-цикл
+    /// B800/9800 (b27=1 — свободный ход), клик On → B000/9000 (b27=0 — ПЛИС
+    /// слушает компаратор; при уровне выше верха волны шина молчит, экран
+    /// «Waiting for trigger»). Два перехода подряд, всё остальное неизменно.
+    #[test]
+    fn live_golden_trig_on_off_run_words() {
+        let sp = spec();
+        let s = Settings {
+            vdiv1: 0, // 2V → wire 0x24
+            vdiv2: 1, // 1V → wire 0x58
+            time: 14, // 2µs → rate 0x00
+            trgsrc: TrgSource::Ch1,
+            trgedge: TrgEdge::Negative,
+            ..Default::default()
+        };
+        let off = Settings { trgon: false, ..s.clone() };
+        let on = Settings { trgon: true, ..s.clone() };
+        let [f0, f1] = encode_rearm(&sp, &off).unwrap();
+        let (low0, high0) = decode_control_word(&sp, &f0).unwrap();
+        let (low1, high1) = decode_control_word(&sp, &f1).unwrap();
+        assert_eq!((high0, low0), (0x9800, 0x2458), "Off, strobe=0");
+        assert_eq!((high1, low1), (0xB800, 0x2458), "Off, strobe=1");
+        let [g0, g1] = encode_rearm(&sp, &on).unwrap();
+        let (low0, high0) = decode_control_word(&sp, &g0).unwrap();
+        let (low1, high1) = decode_control_word(&sp, &g1).unwrap();
+        assert_eq!((high0, low0), (0x9000, 0x2458), "On, strobe=0");
+        assert_eq!((high1, low1), (0xB000, 0x2458), "On, strobe=1");
+    }
+
+    #[test]
+    fn trig_dac_maps_screen_to_comparator_scale() {
+        // середина экрана (119) → 0 В компаратора → 90
+        let base = Settings { vdiv1: 1, ..Default::default() };
+        let at = |lvl: u8, vd: u8| {
+            trig_dac(&Settings { trglevel: lvl, vdiv1: vd, ..base.clone() })
+        };
+        assert_eq!(at(119, 0), 90);
+        // +1 В при 2 В/дел = +16 экраннных отсчётов → DAC 95
+        assert_eq!(at(135, 0), 95);
+        // +1 В при 1 В/дел = +32 отсчёта → те же 95
+        assert_eq!(at(151, 1), 95);
+        // −1 В при 2 В/дел → 85
+        assert_eq!(at(103, 0), 85);
+        // верх экрана при 2 В/дел (+8.4 В) не лезет за 254 и держит ~131
+        assert_eq!(at(254, 0), 132);
     }
 
     #[test]
@@ -1049,7 +1161,7 @@ mod tests {
                 ch2_byte: 0x1B,
                 rate: 0x78,
                 src_bits: 0,
-                lvl_en: true,
+                free_run: true,
                 edge_bit: false,
                 ets: false,
             ets_ch2_only: false,
@@ -1076,7 +1188,7 @@ mod tests {
                 ch2_byte: 0x01,
                 rate: 0x00,
                 src_bits: 2,
-                lvl_en: false,
+                free_run: false,
                 edge_bit: false,
                 ets: true,
             ets_ch2_only: false,
@@ -1147,14 +1259,14 @@ mod tests {
     #[test]
     fn rate_ladder_live_confirmed() {
         let sp = spec();
-        // прогон вендора 12.12: 0.1ms мертва, 50µs=7C (idx10), 20µs=7D, 10µs=7E,
-        // 5µs=40 (idx13? нет: idx12=10µs→7E; idx13=5µs→40), 2µs=20 (idx14)
-        assert!(time_rate(&sp, 9).is_err()); // 0.1ms — аппаратно нет шага
-        assert_eq!(time_rate(&sp, 10).unwrap(), 0x7C); // 50µs
-        assert_eq!(time_rate(&sp, 11).unwrap(), 0x7D); // 20µs
-        assert_eq!(time_rate(&sp, 12).unwrap(), 0x7E); // 10µs
-        assert_eq!(time_rate(&sp, 13).unwrap(), 0x40); // 5µs
-        assert_eq!(time_rate(&sp, 14).unwrap(), 0x20); // 2µs
+        // лестница 13.12 (разбор switch(e722) + метки mem.bin + полный
+        // раскод 18 807 CW-кадров fp9256b.log): хвост был сдвинут на шаг.
+        assert_eq!(time_rate(&sp, 9).unwrap(), 0x7C); // 0.1ms — живая кнопка!
+        assert_eq!(time_rate(&sp, 10).unwrap(), 0x7D); // 50µs
+        assert_eq!(time_rate(&sp, 11).unwrap(), 0x7E); // 20µs
+        assert_eq!(time_rate(&sp, 12).unwrap(), 0x40); // 10µs
+        assert_eq!(time_rate(&sp, 13).unwrap(), 0x20); // 5µs
+        assert_eq!(time_rate(&sp, 14).unwrap(), 0x00); // 2µs = 50 MS/s
         // хендлеры кнопок WinDso (FUN_004a92d0/004a93a4/004a947c → FUN_004b1764):
         assert_eq!(time_rate(&sp, 1).unwrap(), 0x61); // 50ms
         assert_eq!(time_rate(&sp, 2).unwrap(), 0x62); // 20ms
@@ -1173,13 +1285,14 @@ mod tests {
     fn ypos_centered_at_0x80() {
         let sp = spec();
         assert_eq!(ypos_byte(&sp, 0), 0x80);
-        // банковскала из трассы: 2V→77/7A, 1V→75/7D, 0.5V→78/78
-        assert_eq!(ypos_cal_byte(&sp, 0, 0, false), 0x77);
-        assert_eq!(ypos_cal_byte(&sp, 0, 1, false), 0x75);
-        assert_eq!(ypos_cal_byte(&sp, 0, 2, false), 0x78);
-        assert_eq!(ypos_cal_byte(&sp, 0, 0, true), 0x7A);
-        assert_eq!(ypos_cal_byte(&sp, 0, 1, true), 0x7D);
-        assert_eq!(ypos_cal_byte(&sp, 0, 2, true), 0x78);
+        // байты ровно как в трассе (STARTUP.md): CH1 2В=0x78, 1В=0x77, 500м=0x75
+        assert_eq!(ypos_cal_byte(&sp, 0, 0, false), 0x78);
+        assert_eq!(ypos_cal_byte(&sp, 0, 1, false), 0x77);
+        assert_eq!(ypos_cal_byte(&sp, 0, 2, false), 0x75);
+        // CH2: 2В=0x78, 1В=0x7A (121+2−1), 500м=0x7D (+5)
+        assert_eq!(ypos_cal_byte(&sp, 0, 0, true), 0x78);
+        assert_eq!(ypos_cal_byte(&sp, 0, 1, true), 0x7A);
+        assert_eq!(ypos_cal_byte(&sp, 0, 2, true), 0x7D);
         assert_eq!(ypos_byte(&sp, 127), 0xFF);
         assert_eq!(ypos_byte(&sp, -128), 0x00);
     }
@@ -1410,7 +1523,7 @@ mod tests {
         // полный побайтовый свер с файлом, если он на месте (env — тот же
         // PCSU_FIRMWARE_CW, что читает драйвер)
         let path = std::env::var("PCSU_FIRMWARE_CW")
-            .unwrap_or_else(|_| "/home/dsh/scope/pclab/st_m_golden.cw".into());
+            .unwrap_or_else(|_| "st_m_golden.cw".into());
         match std::fs::read(&path) {
             Ok(gold) => {
                 assert_eq!(gold.len(), CW_IMAGE_LEN);
@@ -1454,7 +1567,7 @@ mod tests {
             }
             w
         };
-        assert_eq!(word_of(&frames[0]), 0x000, "reg0 (уровень Ch1) = 0x00");
+        assert_eq!(word_of(&frames[0]), 0x048, "reg0 (уровень Ch1) = DAC 72 (дно экрана при 1 В/дел)");
         assert_eq!(word_of(&frames[1]), 0x777, "reg7 data = 0x77");
         assert_eq!(word_of(&frames[2]), 0x57A, "reg5 data = 0x7A");
         // CW группы конфигурации: apply=0 без строба, затем apply=1 СО стробом
@@ -1501,7 +1614,7 @@ mod tests {
                     ch2_byte: 0x58,
                     rate: 0x78,
                     src_bits: 0,
-                    lvl_en: true,
+                    free_run: true,
                     edge_bit: false,
                     ets: false,
             ets_ch2_only: false,

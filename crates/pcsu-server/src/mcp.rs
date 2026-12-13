@@ -134,8 +134,8 @@ fn tools_spec() -> Vec<Value> {
         json!({"name":"scope_ui","description":"Экранное состояние осциллографа (общее для веб-страницы и агента): режим, зум, панорама, позиции, курсоры, настройки SA/водопада. Пустые аргументы — прочитать; патч — изменить (страница подхватит сама). cmd: auto|fit|reset_cursors — выполнить экранные кнопки.","inputSchema":obj(json!({
             "mode":{"type":"integer","minimum":0,"maximum":2,"description":"0=SCOPE 1=SA 2=SPECTRO"},
             "vis":{"type":"array","items":{"type":"boolean"},"minItems":2,"maxItems":2},
-            "hz":{"type":"number","minimum":1,"maximum":1000},
-            "vz":{"type":"array","items":{"type":"number","minimum":1,"maximum":1000},"minItems":2,"maxItems":2},
+            "hz":{"type":"number","minimum":0.01,"maximum":100,"description":"зум по горизонтали: 0.01=уменьшение в 100 раз, 100=увеличение в 100 раз"},
+            "vz":{"type":"array","items":{"type":"number","minimum":0.01,"maximum":100},"minItems":2,"maxItems":2},
             "vpan":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2},
             "shift_n":{"type":"integer","description":"сдвиг окна в отсчётах (1 деление = 409.6 отсчёта)"},
             "posv":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2,"description":"позиция каналов в вольтах"},
@@ -189,7 +189,7 @@ async fn call_tool(app: &App, name: &str, args: &Value) -> Result<Value, String>
             let action = args.get("action").and_then(Value::as_str).unwrap_or("run");
             if app.cfg_pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
                 let want = app.settings_now();
-                if let Ok(a) = app.dev.as_ref().unwrap().apply_settings(want).await {
+                if let Ok(a) = app.dev.as_ref().unwrap().apply_worker_style(want).await {
                     *app.cfg_applied.lock().unwrap() = Some(a);
                 }
                 *app.cfg_last_apply.lock().unwrap() = std::time::Instant::now();
@@ -241,7 +241,8 @@ async fn call_tool(app: &App, name: &str, args: &Value) -> Result<Value, String>
             let mut measures = serde_json::Map::new();
             let mut samples = serde_json::Map::new();
             for (nm, d) in chans {
-                measures.insert(nm.into(), measure(d, &frame));
+                let chix = usize::from(nm == "ch2");
+                measures.insert(nm.into(), measure(d, &frame, chix));
                 if full {
                     // только настоящие отсчёты: хвост-заполнитель до 4096
                     // (повтор последнего значения) в массив данных не отдаём
@@ -249,11 +250,11 @@ async fn call_tool(app: &App, name: &str, args: &Value) -> Result<Value, String>
                     let arr: Vec<Value> = if counts_unit {
                         d[..real].iter().map(|c| json!(*c)).collect()
                     } else {
-                        d[..real].iter().map(|c| json!(volt(*c, &frame))).collect()
+                        d[..real].iter().map(|c| json!(volt(*c, &frame, usize::from(nm == "ch2")))).collect()
                     };
                     samples.insert(nm.into(), Value::Array(arr));
                 } else if n_samples > 0 {
-                    samples.insert(nm.into(), json!(decimated(d, &frame, n_samples)));
+                    samples.insert(nm.into(), json!(decimated(d, &frame, usize::from(nm == "ch2"), n_samples)));
                 }
             }
             out["measures"] = Value::Object(measures);
@@ -281,16 +282,16 @@ async fn call_tool(app: &App, name: &str, args: &Value) -> Result<Value, String>
                 .await
                 .or(api::wait_slot(app, Duration::from_secs(6)).await)
                 .ok_or("кадров нет — включите run или single")?;
-            let data = match args.get("ch").and_then(Value::as_str).unwrap_or("ch1") {
-                "ch2" => &frame.ch2,
-                _ => &frame.ch1,
+            let (data, chix) = match args.get("ch").and_then(Value::as_str).unwrap_or("ch1") {
+                "ch2" => (&frame.ch2, 1usize),
+                _ => (&frame.ch1, 0usize),
             };
             let want_peaks = args.get("peaks").and_then(Value::as_u64).unwrap_or(5).clamp(1, 20) as usize;
             let win_idx = match args.get("window").and_then(Value::as_str) {
                 Some(w) => crate::ui::SA_WINDOWS.iter().position(|n| *n == w).unwrap_or(1) as u8,
                 None => app.ui.lock().unwrap().sa.win_idx,
             };
-            Ok(spectrum(data, &frame, want_peaks, win_idx))
+            Ok(spectrum(data, &frame, chix, want_peaks, win_idx))
         }
         "scope_ui" => {
             let mut u = app.ui.lock().unwrap();
@@ -338,6 +339,7 @@ fn frame_meta_json(f: &pcsu_core::frame::Frame) -> Value {
         "seq": f.seq,
         "sample_rate_hz": f.sample_rate_hz,
         "full_scale_mv": f.full_scale_mv,
+        "full_scale_ch2_mv": f.full_scale_ch2_mv,
         "ground_level": f.ground_level,
         "trigger_index": f.trigger_index,
         "samples_total": f.ch1.len(),
@@ -346,13 +348,13 @@ fn frame_meta_json(f: &pcsu_core::frame::Frame) -> Value {
 
 // ---------------------------------------------------------------- измерения
 
-/// В count → вольты.
+/// count → вольты по шкале КАНАЛА (13.12: у CH2 своя полная шкала).
 #[inline]
-fn volt(c: u8, f: &pcsu_core::frame::Frame) -> f64 {
-    (f64::from(c) - f.ground_level) * f.full_scale_mv / 256.0 / 1000.0
+fn volt(c: u8, f: &pcsu_core::frame::Frame, ch: usize) -> f64 {
+    (f64::from(c) - f.ground_level) * f.volts_per_count(ch)
 }
 
-fn measure(d: &[u8], f: &pcsu_core::frame::Frame) -> Value {
+fn measure(d: &[u8], f: &pcsu_core::frame::Frame, ch: usize) -> Value {
     if d.is_empty() {
         return json!({"error": "нет данных"});
     }
@@ -361,7 +363,7 @@ fn measure(d: &[u8], f: &pcsu_core::frame::Frame) -> Value {
     let mut vmax = f64::MIN;
     let mut sum = 0f64;
     for c in d {
-        let v = volt(*c, f);
+        let v = volt(*c, f, ch);
         vmin = vmin.min(v);
         vmax = vmax.max(v);
         sum += v;
@@ -369,7 +371,7 @@ fn measure(d: &[u8], f: &pcsu_core::frame::Frame) -> Value {
     let mean = sum / n as f64;
     let mut sq = 0f64;
     for c in d {
-        let v = volt(*c, f) - mean;
+        let v = volt(*c, f, ch) - mean;
         sq += v * v;
     }
     let vrms_ac = (sq / n as f64).sqrt();
@@ -383,14 +385,14 @@ fn measure(d: &[u8], f: &pcsu_core::frame::Frame) -> Value {
     let mut duty = f64::NAN;
     let mut rise = f64::NAN;
     let mut fall = f64::NAN;
-    if vpp > (f.full_scale_mv / 256.0 / 1000.0) * 3.0 {
+    if vpp > f.volts_per_count(ch) * 3.0 {
         // ≥3 LSB размах — иначе это шум
         let mid = (vmax + vmin) / 2.0;
         let band = vpp * 0.05;
-        let mut high = volt(d[0], f) > mid;
+        let mut high = volt(d[0], f, ch) > mid;
         let mut edges: Vec<(usize, bool)> = Vec::new();
         for i in 1..n {
-            let v = volt(d[i], f);
+            let v = volt(d[i], f, ch);
             if high && v < mid - band {
                 high = false;
                 edges.push((i, false));
@@ -408,7 +410,7 @@ fn measure(d: &[u8], f: &pcsu_core::frame::Frame) -> Value {
             let mut hi_samples = 0f64;
             let (a, b) = (rises[0], *rises.last().unwrap());
             for i in a..b {
-                if volt(d[i], f) > mid {
+                if volt(d[i], f, ch) > mid {
                     hi_samples += 1.0;
                 }
             }
@@ -419,7 +421,7 @@ fn measure(d: &[u8], f: &pcsu_core::frame::Frame) -> Value {
         let hi = vmin + vpp * 0.9;
         let (mut t10, mut t90) = (None, None);
         for i in 0..n {
-            let v = volt(d[i], f);
+            let v = volt(d[i], f, ch);
             if t10.is_none() && v >= lo {
                 t10 = Some(i);
             } else if t10.is_some() && t90.is_none() && v >= hi {
@@ -432,7 +434,7 @@ fn measure(d: &[u8], f: &pcsu_core::frame::Frame) -> Value {
         }
         let (mut u90, mut u10) = (None, None);
         for i in 0..n {
-            let v = volt(d[i], f);
+            let v = volt(d[i], f, ch);
             if u90.is_none() && v <= hi {
                 u90 = Some(i);
             } else if u90.is_some() && u10.is_none() && v <= lo {
@@ -459,7 +461,7 @@ fn r6(v: f64) -> f64 {
     (v * 1e6).round() / 1e6
 }
 
-fn decimated(d: &[u8], f: &pcsu_core::frame::Frame, points: usize) -> Vec<f64> {
+fn decimated(d: &[u8], f: &pcsu_core::frame::Frame, ch: usize, points: usize) -> Vec<f64> {
     let n = d.len();
     if points == 0 || n == 0 {
         return vec![];
@@ -472,7 +474,7 @@ fn decimated(d: &[u8], f: &pcsu_core::frame::Frame, points: usize) -> Vec<f64> {
             // по бакету — экстремум ближе к нулю, чтобы не терять пики
             let (mut mn, mut mx) = (f64::MAX, f64::MIN);
             for c in &d[lo..hi] {
-                let v = volt(*c, f);
+                let v = volt(*c, f, ch);
                 mn = mn.min(v);
                 mx = mx.max(v);
             }
@@ -527,7 +529,7 @@ fn fft(re: &mut [f64], im: &mut [f64]) {
     }
 }
 
-fn spectrum(data: &[u8], f: &pcsu_core::frame::Frame, want_peaks: usize, win_idx: u8) -> Value {
+fn spectrum(data: &[u8], f: &pcsu_core::frame::Frame, ch: usize, want_peaks: usize, win_idx: u8) -> Value {
     let n = data.len().next_power_of_two();
     if n < 64 || f.sample_rate_hz <= 0.0 {
         return json!({"error": "кадр непригоден для БПФ"});
@@ -549,7 +551,7 @@ fn spectrum(data: &[u8], f: &pcsu_core::frame::Frame, want_peaks: usize, win_idx
             2 => 0.54 - 0.46 * x.cos(),
             _ => 0.42 - 0.5 * x.cos() + 0.08 * (2.0 * x).cos(),
         };
-        re[i] = volt(data[i], f) * w;
+        re[i] = volt(data[i], f, ch) * w;
     }
     fft(&mut re, &mut im);
     let df = f.sample_rate_hz / n as f64;
