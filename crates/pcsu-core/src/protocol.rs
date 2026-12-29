@@ -27,7 +27,7 @@
 //! b31 apply          — «применить» (всегда 1 в рабочем слове)
 //! b30 ETS            — режим ETS (e91a≠0); при ETS код развёртки |= 0x80
 //! b29 строб оцифровки — пульс захвата: 1 → идёт кадр, 0 → пауза (наш strobe)
-//! b28 фронт e72d     — ИНВЕРТИРУЕТСЯ при источнике Ch2; ↑→0, ↓→1 (наблюдение)
+//! b28 фронт e72d     — inverted for EXT only; ↑→0, ↓→1 (наблюдение)
 //! b27 свободный ход e72c — СТАВИТСЯ ПРИ ВЫКЛЮЧЕННОМ триггере (наш !trgon).
 //!   Живое наблюдение 13.12 вечер (трасса на бегущем вендоре, pid 16196):
 //!   клик Off → RUN-пара B800/9800 (b27=1, волна на каждый строб независимо
@@ -37,7 +37,7 @@
 //!   с ней наш триггер никогда не gating-овал. Старое золотое A27D4902 из
 //!   холодного трейса 12.12 имело b27=0 ⇒ та сессия работала С ВКЛЮЧЁННЫМ
 //!   триггером (метка «Trig Off» в тесте была ошибочной).
-//! b9..8 источник     — 0=Ch1, 1=Ch2, 2=Ext (живой вендор работал с src=2!)
+//! b9..8 источник     — 0=CH1, 2=CH2, 1=EXT (vendor program)
 //! b7..0 код развёртки — лестница подтверждена живьём (7C=100µs, 7D=50µs...)
 //! b15..8 low: байт CH1, b7..0 low: байт CH2 (маскированные, см. ch_byte)
 //! ```
@@ -212,10 +212,12 @@ impl Default for ProtocolSpec {
                // idx14=0x00 (50 MS/s) кодом подтверждён, но живьём нами ещё не отправлялся.
                // TODO(protocol-re): ETS-множители idx15..18
             trg_src_ch1: 0,
-            trg_src_ch2: 1, // трасса: 0=Ch1, 1=Ch2, 2=Ext
-            trg_src_ext: 2,
+            // Vendor program (control word builder): CH1=0, CH2=2, EXT=1. CH1 and CH2
+            // share level register 0, EXT has register 1 and the inverted edge bit.
+            trg_src_ch2: 2,
+            trg_src_ext: 1,
             trig_level_reg_ch1: 0,
-            trig_level_reg_ch2: 1,
+            trig_level_reg_ch2: 0,
             ypos_reg_ch1: 7,
             ypos_reg_ch2: 5,
             ypos_center: 0x80,
@@ -416,8 +418,8 @@ pub fn encode_ets_words(
     s: &Settings,
 ) -> Result<[WireFrame; 3]> {
     let base = CwParams {
-        ch1_byte: ch_byte(spec, 0, s.vdiv1),
-        ch2_byte: ch_byte(spec, 1, s.vdiv2),
+        ch1_byte: ch_byte_coupled(spec, 0, s.vdiv1, s.coup1),
+        ch2_byte: ch_byte_coupled(spec, 1, s.vdiv2, s.coup2),
         rate: time_rate(spec, s.time)?,
         src_bits: trg_src_bits(spec, s.trgsrc),
         free_run: !s.trgon,
@@ -441,6 +443,29 @@ pub fn encode_ets_words(
         &CwParams { apply: false, strobe: true, ets_high_only: true, ..base },
     );
     Ok([arm, off, on])
+}
+
+/// Trigger level register for a source: CH1 and CH2 share one, EXT has its own.
+fn level_reg(spec: &ProtocolSpec, src: TrgSource) -> u8 {
+    match src {
+        TrgSource::Ch1 => spec.trig_level_reg_ch1,
+        TrgSource::Ch2 => spec.trig_level_reg_ch2,
+        TrgSource::Ext => 1,
+    }
+}
+
+/// Channel byte with input coupling, as in the vendor program: AC clears the
+/// DC bit, GND sets the ground bit and opens the attenuator taps.
+pub fn ch_byte_coupled(spec: &ProtocolSpec, ch: u8, idx: u8, c: crate::config::Coupling) -> u8 {
+    use crate::config::Coupling::*;
+    let b = ch_byte(spec, ch, idx);
+    match (ch & 1, c) {
+        (_, Dc) => b,
+        (0, Ac) => b & 0x5F,
+        (_, Ac) => b & 0x3F,
+        (0, Gnd) => (b | 0x10) & 0xF8,
+        (_, Gnd) => (b | 0x20) & 0xF1,
+    }
 }
 
 pub fn trg_src_bits(spec: &ProtocolSpec, src: TrgSource) -> u8 {
@@ -489,7 +514,7 @@ pub fn ypos_cal_byte(spec: &ProtocolSpec, ypos: i8, vdiv: u8, ch2: bool) -> u8 {
 /// (e72d). // TODO(protocol-re): второе наблюдение для подтверждения полярности
 pub fn edge_bit(_spec: &ProtocolSpec, edge: TrgEdge, src: TrgSource) -> bool {
     let base = matches!(edge, TrgEdge::Negative);
-    if matches!(src, TrgSource::Ch2) {
+    if matches!(src, TrgSource::Ext) {
         !base
     } else {
         base
@@ -500,8 +525,8 @@ fn cw_for(spec: &ProtocolSpec, s: &Settings, apply: bool, strobe: bool) -> WireF
     control_word(
         spec,
         &CwParams {
-            ch1_byte: ch_byte(spec, 0, s.vdiv1),
-            ch2_byte: ch_byte(spec, 1, s.vdiv2),
+            ch1_byte: ch_byte_coupled(spec, 0, s.vdiv1, s.coup1),
+            ch2_byte: ch_byte_coupled(spec, 1, s.vdiv2, s.coup2),
             rate: time_rate(spec, s.time).unwrap_or(0), // ETS отсекается выше по стеку
             src_bits: trg_src_bits(spec, s.trgsrc),
             free_run: !s.trgon,
@@ -533,8 +558,8 @@ pub fn encode_ets_exit(spec: &ProtocolSpec, s: &Settings) -> Result<[WireFrame; 
         control_word(
             spec,
             &CwParams {
-                ch1_byte: ch_byte(spec, 0, s.vdiv1),
-                ch2_byte: ch_byte(spec, 1, s.vdiv2),
+                ch1_byte: ch_byte_coupled(spec, 0, s.vdiv1, s.coup1),
+                ch2_byte: ch_byte_coupled(spec, 1, s.vdiv2, s.coup2),
                 rate: time_rate(spec, s.time).unwrap_or(0),
                 src_bits: trg_src_bits(spec, s.trgsrc),
                 free_run: !s.trgon,
@@ -550,34 +575,22 @@ pub fn encode_ets_exit(spec: &ProtocolSpec, s: &Settings) -> Result<[WireFrame; 
     Ok([mk(false), mk(true)])
 }
 
-/// Пересчёт экранного счётчика уровня в ШКАЛУ КОМПАРТОРА ПЛИС.
+/// Trigger level → DAC of the FPGA's comparator.
 ///
-/// Экран и компаратор живут в разных шкалах. Калибровка вендора
-/// (WinDso.ini [Calibration_1000], снята 13.12 с живой панели): 0 В = 90
-/// отсчётов DAC, нижний/верхний упоры ползунка 47/130 — т.е. ≈5 DAC-отсчётов
-/// на вольт и НЕ зависит от В/дел (набор калибровок один). Экранные счётчики:
-/// GND≈119 при 2 В/дел, p99−p1 синуса 66 отсчётов = 4.1 В → 16.1 экранных
-/// отсчёта на вольт при 2 В/дел (измерено 13.12); scaleится обратно
-/// пропорционально В/дел (32.2/В_на_деление).
-///
-/// Было: raw `s.trglevel` прямо в reg0 — компаратор получал случайное
-/// напряжение (127 ≈ +7.4 В на 1 В/дел), а с всегда взведённым b27 это было
-/// не видно. Стало: честный пересчёт по действующему В/дел канала-источника.
+/// The comparator sits behind the input attenuator, so the level follows the raw
+/// ADC count (the height on the screen) and does not depend on V/div. A higher
+/// DAC value means a lower voltage. Measured on a PCSU1000: counts 32 / 127 / 223
+/// need DAC 137 / 90 / 49 (CH2 within 5 steps). The vendor's own calibration
+/// (WinDso.ini [Calibration_1000]) has the same mid value 90 and end stops 47/130.
 pub fn trig_dac(s: &Settings) -> u8 {
-    // милливольты на деление по лестнице В/дел (индексы vdiv1/vdiv2)
-    const VDIV_MILLI: [i32; 9] = [2000, 1000, 500, 200, 100, 50, 20, 10, 5];
-    let vdiv = VDIV_MILLI[(if matches!(s.trgsrc, TrgSource::Ch2) {
-        s.vdiv2
-    } else {
-        s.vdiv1
-    } % 9) as usize];
-    // экранная середина (0 В) при нулевом смещении = 119 (замер 13.12;
-    // калибровочный offs_1=121 из ini того же порядка — дрейф за годы)
-    let delta_scr = i64::from(s.trglevel) - 119;
-    // вольты = delta_scr * vdiv_mv / 32200 (32.2 отсчёта/В при 1 В/дел);
-    // DAC = 90 + 5*вольты = 90 + delta_scr * vdiv_milli / 6440
-    let dac = 90i64 + (delta_scr * i64::from(vdiv) + 3220).div_euclid(6440);
-    dac.clamp(0, 254) as u8
+    if matches!(s.trgsrc, TrgSource::Ext) {
+        // vendor calibration: mid level of the external comparator is about 50
+        return (50.0 - (f64::from(s.trglevel) - 127.0) * 0.47)
+            .round()
+            .clamp(0.0, 254.0) as u8;
+    }
+    let dac = 90.0 - (f64::from(s.trglevel) - 127.0) * 0.46;
+    dac.round().clamp(0.0, 254.0) as u8
 }
 
 /// Пульс оцифровки: пара CW со strobe=0 / strobe=1. Между ними драйвер держит
@@ -591,11 +604,7 @@ pub fn encode_rearm(spec: &ProtocolSpec, s: &Settings) -> Result<[WireFrame; 2]>
 /// приложении: reg(level) → reg(7) → reg(5) → CW(apply=0) → CW(apply=1).
 pub fn encode_apply_settings(spec: &ProtocolSpec, s: &Settings) -> Result<Vec<WireFrame>> {
     time_rate(spec, s.time)?; // ETS → ошибка
-    let lvl_reg = if matches!(s.trgsrc, TrgSource::Ch2) {
-        spec.trig_level_reg_ch2
-    } else {
-        spec.trig_level_reg_ch1
-    };
+    let lvl_reg = level_reg(spec, s.trgsrc);
     Ok(vec![
         write_register(spec, lvl_reg, trig_dac(s)),
         write_register(spec, spec.ypos_reg_ch1, ypos_byte(spec, s.ypos1)),
@@ -615,11 +624,7 @@ pub fn encode_apply_settings(spec: &ProtocolSpec, s: &Settings) -> Result<Vec<Wi
 /// зависаний без него; ПЛИС воспринимает его как лишний строб оцифровки.
 pub fn encode_apply_live(spec: &ProtocolSpec, s: &Settings) -> Result<Vec<WireFrame>> {
     time_rate(spec, s.time)?; // ETS → ошибка
-    let lvl_reg = if matches!(s.trgsrc, TrgSource::Ch2) {
-        spec.trig_level_reg_ch2
-    } else {
-        spec.trig_level_reg_ch1
-    };
+    let lvl_reg = level_reg(spec, s.trgsrc);
     Ok(vec![
         write_register(spec, lvl_reg, trig_dac(s)),
         // 13.12 вечер (STARTUP.md): вендор пишет r7/r5 С БАНКОСКАЛОЙ декады:
@@ -641,11 +646,7 @@ pub fn encode_apply_live(spec: &ProtocolSpec, s: &Settings) -> Result<Vec<WireFr
 /// именно она перезапускает компаратор (голый CW-строб FPGA игнорит).
 pub fn encode_trig_level_reg(spec: &ProtocolSpec, s: &Settings) -> Result<WireFrame> {
     time_rate(spec, s.time)?;
-    let lvl_reg = if matches!(s.trgsrc, TrgSource::Ch2) {
-        spec.trig_level_reg_ch2
-    } else {
-        spec.trig_level_reg_ch1
-    };
+    let lvl_reg = level_reg(spec, s.trgsrc);
     Ok(write_register(spec, lvl_reg, trig_dac(s)))
 }
 
@@ -1062,7 +1063,7 @@ mod tests {
             vdiv1: 5, // 50mV → wire 0x69, в выкл. виде 0x49
             vdiv2: 6, // 20mV → wire 0x42, в выкл. виде 0x02
             time: 10, // 50µs → rate 0x7D (лестница 13.12: 7C это 0.1ms!)
-            trgsrc: TrgSource::Ext, // src=2 на проводе
+            trgsrc: TrgSource::Ch2, // src=2 on the wire is CH2
             trgon: true,            // b27=0: та сессия была С ВКЛЮЧЁННЫМ
                                     // триггером — сегодня (13.12 вечер) живьём
                                     // видно, что b27=1 ставится только при Off;
@@ -1115,21 +1116,23 @@ mod tests {
     }
 
     #[test]
-    fn trig_dac_maps_screen_to_comparator_scale() {
-        // середина экрана (119) → 0 В компаратора → 90
-        let base = Settings { vdiv1: 1, ..Default::default() };
-        let at = |lvl: u8, vd: u8| {
-            trig_dac(&Settings { trglevel: lvl, vdiv1: vd, ..base.clone() })
+    fn trig_dac_follows_the_screen_not_the_volts() {
+        let dac = |lvl: u8, vd: u8, src| {
+            trig_dac(&Settings {
+                trglevel: lvl,
+                vdiv1: vd,
+                vdiv2: vd,
+                trgsrc: src,
+                ..Settings::default()
+            })
         };
-        assert_eq!(at(119, 0), 90);
-        // +1 В при 2 В/дел = +16 экраннных отсчётов → DAC 95
-        assert_eq!(at(135, 0), 95);
-        // +1 В при 1 В/дел = +32 отсчёта → те же 95
-        assert_eq!(at(151, 1), 95);
-        // −1 В при 2 В/дел → 85
-        assert_eq!(at(103, 0), 85);
-        // верх экрана при 2 В/дел (+8.4 В) не лезет за 254 и держит ~131
-        assert_eq!(at(254, 0), 132);
+        for vd in 0..9 {
+            for src in [TrgSource::Ch1, TrgSource::Ch2] {
+                assert_eq!(dac(127, vd, src), 90);
+                assert_eq!(dac(32, vd, src), 134); // lower level, higher DAC
+                assert_eq!(dac(223, vd, src), 46);
+            }
+        }
     }
 
     #[test]
@@ -1204,11 +1207,11 @@ mod tests {
     }
 
     #[test]
-    fn edge_bit_inverts_for_ch2_source() {
-        assert!(!edge_bit(&spec(), TrgEdge::Positive, TrgSource::Ext)); // ↑=0 (наблюдение)
-        assert!(edge_bit(&spec(), TrgEdge::Negative, TrgSource::Ext)); // ↓=1
-        assert!(edge_bit(&spec(), TrgEdge::Positive, TrgSource::Ch2)); // инверсия при Ch2
-        assert!(!edge_bit(&spec(), TrgEdge::Negative, TrgSource::Ch2));
+    fn edge_bit_inverts_for_ext_source() {
+        assert!(!edge_bit(&spec(), TrgEdge::Positive, TrgSource::Ch2)); // measured
+        assert!(edge_bit(&spec(), TrgEdge::Negative, TrgSource::Ch2)); // measured
+        assert!(edge_bit(&spec(), TrgEdge::Positive, TrgSource::Ext)); // vendor program
+        assert!(!edge_bit(&spec(), TrgEdge::Negative, TrgSource::Ext));
     }
 
     #[test]
@@ -1277,8 +1280,8 @@ mod tests {
     fn trg_source_bit_mapping() {
         let sp = spec();
         assert_eq!(trg_src_bits(&sp, TrgSource::Ch1), 0);
-        assert_eq!(trg_src_bits(&sp, TrgSource::Ch2), 1);
-        assert_eq!(trg_src_bits(&sp, TrgSource::Ext), 2);
+        assert_eq!(trg_src_bits(&sp, TrgSource::Ch2), 2);
+        assert_eq!(trg_src_bits(&sp, TrgSource::Ext), 1);
     }
 
     #[test]
@@ -1567,7 +1570,11 @@ mod tests {
             }
             w
         };
-        assert_eq!(word_of(&frames[0]), 0x048, "reg0 (уровень Ch1) = DAC 72 (дно экрана при 1 В/дел)");
+        assert_eq!(
+            word_of(&frames[0]),
+            0x094,
+            "reg0 (level CH1) = DAC 148, bottom of the screen"
+        );
         assert_eq!(word_of(&frames[1]), 0x777, "reg7 data = 0x77");
         assert_eq!(word_of(&frames[2]), 0x57A, "reg5 data = 0x7A");
         // CW группы конфигурации: apply=0 без строба, затем apply=1 СО стробом
@@ -1626,5 +1633,23 @@ mod tests {
             assert_eq!(f.len(), 66);
             assert_eq!(&f[..], &golden[block][..], "блок строб={strobe} не совпал с вендором");
         }
+    }
+
+    #[test]
+    fn coupling_and_sources_match_vendor_program() {
+        use crate::config::Coupling::*;
+        let sp = spec();
+        // 1 V/div: CH1 0x2C, CH2 0x58
+        assert_eq!(ch_byte_coupled(&sp, 0, 1, Dc), 0x2C);
+        assert_eq!(ch_byte_coupled(&sp, 0, 1, Ac), 0x0C);
+        assert_eq!(ch_byte_coupled(&sp, 0, 1, Gnd), 0x38);
+        assert_eq!(ch_byte_coupled(&sp, 1, 1, Dc), 0x58);
+        assert_eq!(ch_byte_coupled(&sp, 1, 1, Ac), 0x18);
+        assert_eq!(ch_byte_coupled(&sp, 1, 1, Gnd), 0x70);
+        assert_eq!(trg_src_bits(&sp, TrgSource::Ch2), 2);
+        assert_eq!(trg_src_bits(&sp, TrgSource::Ext), 1);
+        assert_eq!(level_reg(&sp, TrgSource::Ch2), 0);
+        assert!(!edge_bit(&sp, TrgEdge::Positive, TrgSource::Ch2));
+        assert!(edge_bit(&sp, TrgEdge::Positive, TrgSource::Ext));
     }
 }
